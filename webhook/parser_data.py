@@ -13,12 +13,7 @@ from my_redis.queries.updates.pokemons import (
     pokemon_weather_iv_counterseries,
     pokemon_active
 )
-from my_redis.queries.updates.raids import (
-    raids_timeseries,
-    raids_counterseries,
-    raids_hourly_counterseries,
-    raids_daily_counterseries
-)
+from my_redis.queries.updates.raids.raid_events import stage_raid
 from my_redis.queries.updates.invasions import (
     invasions_timeseries,
     invasions_counterseries,
@@ -140,11 +135,7 @@ async def process_raid_data(filtered_data):
     try:
         updates = {}
         async with client.pipeline(transaction=False) as pipe:
-            updates["Raid Timeseries Total"] = (await raids_timeseries.add_raid_timeseries_event(filtered_data, pipe)
-                                                if AppConfig.store_raids_timeseries else _DISABLED)
-            updates["Raid Weekly Counter Total"] = await raids_counterseries.update_raid_counter(filtered_data, pipe)
-            updates["Raid Hourly Counter Total"] = await raids_hourly_counterseries.update_raid_hourly_counter(filtered_data, pipe)
-            updates["Raid Daily Counter Total"] = await raids_daily_counterseries.update_raid_daily_counter(filtered_data, pipe)
+            updates["Raid Counters + Timeseries"] = stage_raid(filtered_data, pipe)
             if AppConfig.store_sql_raid_aggregation:
                 updates["Raid Buffer"] = raids_buffer.stage(pipe, filtered_data)
             await _execute(pipe)
