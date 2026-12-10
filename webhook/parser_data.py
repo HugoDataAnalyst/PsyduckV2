@@ -14,12 +14,7 @@ from my_redis.queries.updates.pokemons import (
     pokemon_active
 )
 from my_redis.queries.updates.raids.raid_events import stage_raid
-from my_redis.queries.updates.invasions import (
-    invasions_timeseries,
-    invasions_counterseries,
-    invasions_hourly_counterseries,
-    invasions_daily_counterseries
-)
+from my_redis.queries.updates.invasions import invasion_events
 from my_redis.queries.updates.quests import (
     quests_timeseries,
     quests_counterseries,
@@ -64,6 +59,7 @@ async def _execute(pipe):
     for res in results or ():
         if isinstance(res, Exception):
             raise res
+    return results
 
 
 async def process_pokemon_data(filtered_data):
@@ -217,14 +213,16 @@ async def process_invasion_data(filtered_data):
     try:
         updates = {}
         async with client.pipeline(transaction=False) as pipe:
-            updates["Invasion Timeseries Total"] = (await invasions_timeseries.add_timeseries_invasion_event(filtered_data, pipe)
-                                                    if AppConfig.store_invasions_timeseries else _DISABLED)
-            updates["Invasion Weekly Counter Total"] = await invasions_counterseries.update_invasion_counter(filtered_data, pipe)
-            updates["Invasion Hourly Counter Total"] = await invasions_hourly_counterseries.update_invasion_hourly_counter(filtered_data, pipe)
-            updates["Invasion Daily Counter Total"] = await invasions_daily_counterseries.update_invasion_daily_counter(filtered_data, pipe)
+            counted_at = invasion_events.stage_invasion(filtered_data, pipe)
             if AppConfig.store_sql_invasion_aggregation:
                 updates["Invasion Buffer"] = invasions_buffer.stage(pipe, filtered_data)
-            await _execute(pipe)
+            counted = (await _execute(pipe))[counted_at]
+        # Counted before under other values (confirmed, or a decoy revealed): move that count
+        if isinstance(counted, (str, bytes)):
+            counted = await invasion_events.move(client, filtered_data, counted)
+            updates["Invasion Counters + Timeseries"] = "MOVED" if counted else "SKIPPED"
+        else:
+            updates["Invasion Counters + Timeseries"] = "COUNTED" if counted else "SKIPPED"
 
         if not _DEBUG:
             return "OK"

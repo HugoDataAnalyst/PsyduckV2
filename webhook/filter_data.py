@@ -652,8 +652,13 @@ class WebhookFilter:
             geofence_name
         )
 
+        expire = message.get("incident_expire_timestamp") or message.get("expiration")
+        expire_utc = (int(expire) - machine_offset * 3600) if expire else true_utc + 3600
+
         # ✅ Extract Invasion Data
         invasion_data = {
+            "invasion_id": message.get("id") or f"{message['pokestop_id']}:{message['start']}",
+            "invasion_expire_utc": expire_utc,
             "invasion_type": message["display_type"],
             "invasion_character": message["character"],
             "invasion_grunt_type": message["grunt_type"],
