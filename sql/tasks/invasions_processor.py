@@ -131,9 +131,12 @@ class InvasionSQLProcessor:
                             DATE(FROM_UNIXTIME(t.first_seen)) AS day_date
                         FROM tmp_ide t
                         ON DUPLICATE KEY UPDATE
-                            `character` = IF(VALUES(confirmed) = 1, VALUES(`character`), `character`),
-                            grunt       = IF(VALUES(confirmed) = 1, VALUES(grunt), grunt),
-                            confirmed   = GREATEST(confirmed, VALUES(confirmed))
+                            invasions_daily_events.`character` = IF(VALUES(confirmed) = 1, VALUES(`character`),
+                                                                    invasions_daily_events.`character`),
+                            invasions_daily_events.grunt       = IF(VALUES(confirmed) = 1, VALUES(grunt),
+                                                                    invasions_daily_events.grunt),
+                            invasions_daily_events.confirmed   = GREATEST(invasions_daily_events.confirmed,
+                                                                          VALUES(confirmed))
                     """)
 
                     await cur.execute("DROP TEMPORARY TABLE IF EXISTS tmp_ide")
