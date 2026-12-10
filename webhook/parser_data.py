@@ -1,4 +1,6 @@
+import asyncio
 import json
+from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
 import config as AppConfig
 from my_redis.queries.buffer import raids_bulk_buffer
 from my_redis.queries.updates.pokemons import (
@@ -31,7 +33,6 @@ from my_redis.queries.buffer.geography_bulk_buffer import GeographyRedisBuffer
 from my_redis.queries.updates.max_battles.max_battle_counterseries import stage_max_battle_counters
 from my_redis.queries.updates.tappables.tappable_counterseries import stage_tappable_counters
 from utils.logger import logger
-from utils.retry_functions import retry
 
 redis_manager = RedisManager()
 pokemon_buffer = PokemonIVRedisBuffer()
@@ -54,8 +55,26 @@ def _summary(header: str, updates: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+# Kept short: the request (and its in-flight events) is held while it waits.
+_RETRY_DELAYS_S = (0.25, 0.5)
+
+
 async def _execute(pipe):
-    results = await retry(pipe.execute, max_attempts=5, delay=2)
+    # execute() empties the pipeline even when it fails, so a retry must queue the
+    # commands again. Only connection errors and timeouts are retried; the failed
+    # attempt may still have reached Redis, so increments not behind a count_once
+    # marker can be applied twice.
+    stack = list(pipe.command_stack)
+    for delay in (*_RETRY_DELAYS_S, None):
+        try:
+            results = await pipe.execute()
+            break
+        except (RedisConnectionError, RedisTimeoutError) as e:
+            if delay is None:
+                raise
+            logger.warning(f"⚠️ Redis pipeline failed ({e}); re-sending {len(stack)} commands in {delay}s")
+            await asyncio.sleep(delay)
+            pipe.command_stack = list(stack)
     for res in results or ():
         if isinstance(res, Exception):
             raise res
