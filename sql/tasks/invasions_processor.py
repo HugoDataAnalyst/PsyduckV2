@@ -116,9 +116,11 @@ class InvasionSQLProcessor:
                     """)
                     upd_ps = cur.rowcount
 
-                    # Insert daily events (IGNORE duplicates, they wil be non existant anyway)
+                    # Golbat re-sends an invasion when it is confirmed (lineup / battle start),
+                    # possibly as another character (a decoy): the confirmed values win, and a
+                    # later unconfirmed copy never undoes them.
                     await cur.execute("""
-                        INSERT IGNORE INTO invasions_daily_events (
+                        INSERT INTO invasions_daily_events (
                             pokestop, display_type, `character`, grunt, confirmed,
                             area_id, seen_at, day_date
                         )
@@ -128,6 +130,13 @@ class InvasionSQLProcessor:
                             FROM_UNIXTIME(t.first_seen) AS seen_at,
                             DATE(FROM_UNIXTIME(t.first_seen)) AS day_date
                         FROM tmp_ide t
+                        ON DUPLICATE KEY UPDATE
+                            invasions_daily_events.`character` = IF(VALUES(confirmed) = 1, VALUES(`character`),
+                                                                    invasions_daily_events.`character`),
+                            invasions_daily_events.grunt       = IF(VALUES(confirmed) = 1, VALUES(grunt),
+                                                                    invasions_daily_events.grunt),
+                            invasions_daily_events.confirmed   = GREATEST(invasions_daily_events.confirmed,
+                                                                          VALUES(confirmed))
                     """)
 
                     await cur.execute("DROP TEMPORARY TABLE IF EXISTS tmp_ide")

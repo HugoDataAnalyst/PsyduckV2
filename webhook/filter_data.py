@@ -556,14 +556,6 @@ class WebhookFilter:
             logger.debug(f"⚠️ Skipping Raid data due to missing fields {missing}: {message}")
             return None
 
-        if "rsvps" in message:
-            rsvps_val = message.get("rsvps")
-            # treat None, "null", "", as acceptable
-            acceptable = (None, "", "null", "NULL")
-            if rsvps_val not in acceptable:
-                logger.debug(f"↩️ Skipping raid due to rsvps value={rsvps_val!r}")
-                return None
-
         required_always = ["gym_id", "level", "latitude", "longitude", "spawn", "start", "end"]
 
         missing = [k for k in required_always if (k not in message or message[k] is None or (isinstance(message[k], str) and message[k].strip() == ""))]
@@ -616,7 +608,8 @@ class WebhookFilter:
             "raid_team_id": message["team_id"],
             "area_id": geofence_id,
             "area_name": geofence_name,
-            "rsvps": message["rsvps"],
+            "raid_spawn_utc": true_utc,
+            "raid_end_utc": true_utc_end,
             "raid_first_seen": local_area_utc,
             "raid_start": local_area_start_utc,
             "raid_end": local_area_end,
@@ -659,8 +652,13 @@ class WebhookFilter:
             geofence_name
         )
 
+        expire = message.get("incident_expire_timestamp") or message.get("expiration")
+        expire_utc = (int(expire) - machine_offset * 3600) if expire else true_utc + 3600
+
         # ✅ Extract Invasion Data
         invasion_data = {
+            "invasion_id": message.get("id") or f"{message['pokestop_id']}:{message['start']}",
+            "invasion_expire_utc": expire_utc,
             "invasion_type": message["display_type"],
             "invasion_character": message["character"],
             "invasion_grunt_type": message["grunt_type"],

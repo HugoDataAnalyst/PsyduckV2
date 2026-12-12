@@ -1,4 +1,6 @@
+import asyncio
 import json
+from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
 import config as AppConfig
 from my_redis.queries.buffer import raids_bulk_buffer
 from my_redis.queries.updates.pokemons import (
@@ -13,18 +15,8 @@ from my_redis.queries.updates.pokemons import (
     pokemon_weather_iv_counterseries,
     pokemon_active
 )
-from my_redis.queries.updates.raids import (
-    raids_timeseries,
-    raids_counterseries,
-    raids_hourly_counterseries,
-    raids_daily_counterseries
-)
-from my_redis.queries.updates.invasions import (
-    invasions_timeseries,
-    invasions_counterseries,
-    invasions_hourly_counterseries,
-    invasions_daily_counterseries
-)
+from my_redis.queries.updates.raids.raid_events import stage_raid
+from my_redis.queries.updates.invasions import invasion_events
 from my_redis.queries.updates.quests import (
     quests_timeseries,
     quests_counterseries,
@@ -41,7 +33,6 @@ from my_redis.queries.buffer.geography_bulk_buffer import GeographyRedisBuffer
 from my_redis.queries.updates.max_battles.max_battle_counterseries import stage_max_battle_counters
 from my_redis.queries.updates.tappables.tappable_counterseries import stage_tappable_counters
 from utils.logger import logger
-from utils.retry_functions import retry
 
 redis_manager = RedisManager()
 pokemon_buffer = PokemonIVRedisBuffer()
@@ -64,11 +55,30 @@ def _summary(header: str, updates: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+# Kept short: the request (and its in-flight events) is held while it waits.
+_RETRY_DELAYS_S = (0.25, 0.5)
+
+
 async def _execute(pipe):
-    results = await retry(pipe.execute, max_attempts=5, delay=2)
+    # execute() empties the pipeline even when it fails, so a retry must queue the
+    # commands again. Only connection errors and timeouts are retried; the failed
+    # attempt may still have reached Redis, so increments not behind a count_once
+    # marker can be applied twice.
+    stack = list(pipe.command_stack)
+    for delay in (*_RETRY_DELAYS_S, None):
+        try:
+            results = await pipe.execute()
+            break
+        except (RedisConnectionError, RedisTimeoutError) as e:
+            if delay is None:
+                raise
+            logger.warning(f"⚠️ Redis pipeline failed ({e}); re-sending {len(stack)} commands in {delay}s")
+            await asyncio.sleep(delay)
+            pipe.command_stack = list(stack)
     for res in results or ():
         if isinstance(res, Exception):
             raise res
+    return results
 
 
 async def process_pokemon_data(filtered_data):
@@ -140,11 +150,7 @@ async def process_raid_data(filtered_data):
     try:
         updates = {}
         async with client.pipeline(transaction=False) as pipe:
-            updates["Raid Timeseries Total"] = (await raids_timeseries.add_raid_timeseries_event(filtered_data, pipe)
-                                                if AppConfig.store_raids_timeseries else _DISABLED)
-            updates["Raid Weekly Counter Total"] = await raids_counterseries.update_raid_counter(filtered_data, pipe)
-            updates["Raid Hourly Counter Total"] = await raids_hourly_counterseries.update_raid_hourly_counter(filtered_data, pipe)
-            updates["Raid Daily Counter Total"] = await raids_daily_counterseries.update_raid_daily_counter(filtered_data, pipe)
+            updates["Raid Counters + Timeseries"] = stage_raid(filtered_data, pipe)
             if AppConfig.store_sql_raid_aggregation:
                 updates["Raid Buffer"] = raids_buffer.stage(pipe, filtered_data)
             await _execute(pipe)
@@ -226,14 +232,16 @@ async def process_invasion_data(filtered_data):
     try:
         updates = {}
         async with client.pipeline(transaction=False) as pipe:
-            updates["Invasion Timeseries Total"] = (await invasions_timeseries.add_timeseries_invasion_event(filtered_data, pipe)
-                                                    if AppConfig.store_invasions_timeseries else _DISABLED)
-            updates["Invasion Weekly Counter Total"] = await invasions_counterseries.update_invasion_counter(filtered_data, pipe)
-            updates["Invasion Hourly Counter Total"] = await invasions_hourly_counterseries.update_invasion_hourly_counter(filtered_data, pipe)
-            updates["Invasion Daily Counter Total"] = await invasions_daily_counterseries.update_invasion_daily_counter(filtered_data, pipe)
+            counted_at = invasion_events.stage_invasion(filtered_data, pipe)
             if AppConfig.store_sql_invasion_aggregation:
                 updates["Invasion Buffer"] = invasions_buffer.stage(pipe, filtered_data)
-            await _execute(pipe)
+            counted = (await _execute(pipe))[counted_at]
+        # Counted before under other values (confirmed, or a decoy revealed): move that count
+        if isinstance(counted, (str, bytes)):
+            counted = await invasion_events.move(client, filtered_data, counted)
+            updates["Invasion Counters + Timeseries"] = "MOVED" if counted else "SKIPPED"
+        else:
+            updates["Invasion Counters + Timeseries"] = "COUNTED" if counted else "SKIPPED"
 
         if not _DEBUG:
             return "OK"
