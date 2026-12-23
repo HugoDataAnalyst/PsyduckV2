@@ -22,6 +22,7 @@ from sql.tasks.golbat_pokestops import GolbatSQLPokestops
 from sql.tasks.cleaners.global_partition_cleaner import build_default_cleaner
 from sql.tasks.pokemon_heatmap_flusher import PokemonIVBufferFlusher
 from sql.tasks.pokemon_shiny_flusher import ShinyRateBufferFlusher
+from sql.tasks.shiny_odds_collector import ShinyOddsCollector
 from sql.tasks.invasion_stops_flusher import InvasionsBufferFlusher
 from sql.tasks.weather_flusher import WeatherBufferFlusher
 from sql.tasks.weather_golbat_sync import WeatherGolbatSync
@@ -259,6 +260,11 @@ async def lifespan(app: FastAPI):
             ensure_interval=86400, months_back=2, months_forward=12,
             table="shiny_username_rates", column="month_year",
         )
+        partition_shiny_odds_ensurer = MonthlyPartitionEnsurer(
+            ensure_interval=86400, months_back=2, months_forward=12,
+            table="shiny_odds_hourly", column="month_year",
+        )
+        shiny_odds_collector = ShinyOddsCollector()
         partition_cleaner = build_default_cleaner()
 
         # Initialize backup service leader only
@@ -281,6 +287,10 @@ async def lifespan(app: FastAPI):
             table="shiny_username_rates", column="month_year",
             months_back=2, months_forward=12,
         )
+        await ensure_monthly_partitions(
+            table="shiny_odds_hourly", column="month_year",
+            months_back=2, months_forward=12,
+        )
 
         # Register all services leader only
 
@@ -295,6 +305,10 @@ async def lifespan(app: FastAPI):
                     partition_shiny_rates_ensurer.start, partition_shiny_rates_ensurer.stop),
             Service("flusher:shiny_rates", AppConfig.store_sql_pokemon_shiny,
                     shiny_rate_buffer_flusher.start, shiny_rate_buffer_flusher.stop),
+            Service("partitions:shiny_odds_month", AppConfig.store_sql_shiny_odds,
+                    partition_shiny_odds_ensurer.start, partition_shiny_odds_ensurer.stop),
+            Service("collector:shiny_odds", AppConfig.store_sql_shiny_odds,
+                    shiny_odds_collector.start, shiny_odds_collector.stop),
             # Quests
             Service("partitions:quests_item_daily", AppConfig.store_sql_quest_aggregation,
                     partition_quests_items_ensurer.start, partition_quests_items_ensurer.stop),

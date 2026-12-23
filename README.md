@@ -259,7 +259,9 @@ Controls which event types are persisted to MySQL long-term storage.
 | Key | Default | Description |
 |-----|---------|-------------|
 | `store_sql_pokemon_aggregation` | `true` | Write Pokemon IV events to partitioned SQL tables |
-| `store_sql_pokemon_shiny` | `true` | Write shiny username events to SQL |
+| `store_sql_pokemon_shiny` | `true` | Write shiny username events to SQL (`shiny_username_rates`): shiny rates per account and area |
+| `store_sql_shiny_odds` | `false` | Write encounters and shinies per timezone, species and hour to `shiny_odds_hourly`, summed once an hour from the Redis counters. Far fewer writes than the username table. The first start fills in the hours still in Redis (`counter_pokemon_hourly` retention, up to 60 days) |
+| `shiny_rate_source` | `usernames` | What `/api/sql/get_shiny_rate_data` answers from. `usernames`: measured rate per species, with the `username` and `min_user_n` filters. `odds`: the game's odds, `odds_one_in` (usual) plus `events` (Community Days and other boosts, with their local hours per timezone); an area answers for its whole timezone, the username filters return 400 and `users_contributing`/`shiny_pct_macro` are `null`. Both tables can be stored at once; keep the one you select enabled |
 | `store_sql_raid_aggregation` | `true` | Write raid events to SQL |
 | `store_sql_quest_aggregation` | `true` | Write quest events to SQL |
 | `store_sql_invasion_aggregation` | `true` | Write invasion events to SQL |
@@ -278,6 +280,7 @@ Retention for partitioned SQL tables. Old daily/monthly partitions are automatic
 | `clean_invasion_older_than_x_days` | `15` | Drop invasion partitions older than N days |
 | `clean_weather_older_than_x_days` | `90` | Drop weather partitions older than N days |
 | `clean_pokemon_shiny_older_than_x_months` | `3` | Drop shiny partitions older than N months |
+| `clean_shiny_odds_older_than_x_months` | `12` | Drop shiny odds partitions older than N months (minimum 3) |
 | `partition_drop_batch` | `2` | Expired partitions dropped per `ALTER TABLE`. Small batches keep each table lock short, e.g. after lowering a retention |
 | `partition_drop_pause_seconds` | `10` | Pause between those `ALTER TABLE`s so inserts get through |
 

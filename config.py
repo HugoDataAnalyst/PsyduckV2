@@ -76,6 +76,14 @@ db_container_port = get_env_int('DB_CONTAINER_PORT')
 # SQL Settings
 store_sql_pokemon_aggregation = str(config.get('SQL', {}).get('store_sql_pokemon_aggregation', True)).upper() == "TRUE"
 store_sql_pokemon_shiny = str(config.get('SQL', {}).get('store_sql_pokemon_shiny', True)).upper() == "TRUE"
+# Shinies per timezone, species and hour (shiny_odds_hourly), summed hourly from the Redis counters
+store_sql_shiny_odds = str(config.get('SQL', {}).get('store_sql_shiny_odds', False)).upper() == "TRUE"
+# What /api/sql/get_shiny_rate_data answers from: "usernames" (shiny_username_rates) or "odds" (shiny_odds_hourly)
+shiny_rate_source = str(config.get('SQL', {}).get('shiny_rate_source', "usernames")).lower()
+if shiny_rate_source not in ("usernames", "odds"):
+    raise ValueError(f"SQL.shiny_rate_source must be 'usernames' or 'odds', not {shiny_rate_source!r}")
+if not (store_sql_shiny_odds if shiny_rate_source == "odds" else store_sql_pokemon_shiny):
+    logger.warning(f"⚠️ shiny_rate_source is '{shiny_rate_source}' but its table is not being stored: shiny rates will be missing or outdated")
 store_sql_raid_aggregation = str(config.get('SQL', {}).get('store_sql_raid_aggregation', True)).upper() == "TRUE"
 store_sql_quest_aggregation = str(config.get('SQL', {}).get('store_sql_quest_aggregation', True)).upper() == "TRUE"
 store_sql_invasion_aggregation = str(config.get('SQL', {}).get('store_sql_invasion_aggregation', True)).upper() == "TRUE"
@@ -92,6 +100,7 @@ clean_quest_older_than_x_days = int(config.get('CLEAN_SQL', {}).get("clean_quest
 clean_invasion_older_than_x_days = int(config.get('CLEAN_SQL', {}).get("clean_invasion_older_than_x_days", 15))
 clean_weather_older_than_x_days = int(config.get('CLEAN_SQL', {}).get("clean_weather_older_than_x_days", 90))
 clean_pokemon_shiny_older_than_x_months = int(config.get('CLEAN_SQL', {}).get("clean_pokemon_shiny_older_than_x_months", 3))
+clean_shiny_odds_older_than_x_months = int(config.get('CLEAN_SQL', {}).get("clean_shiny_odds_older_than_x_months", 12))
 # Expired partitions are dropped this many per ALTER, with a pause between ALTERs,
 # so a big retention cut never locks a table for one long drop.
 partition_drop_batch = int(config.get('CLEAN_SQL', {}).get("partition_drop_batch", 2))

@@ -2,6 +2,8 @@
     "SQL": {
         "store_sql_pokemon_aggregation": true,
         "store_sql_pokemon_shiny": true,
+        "store_sql_shiny_odds": false,
+        "shiny_rate_source": "usernames",
         "store_sql_raid_aggregation": true,
         "store_sql_quest_aggregation": true,
         "store_sql_invasion_aggregation": true,
@@ -15,6 +17,7 @@
         "clean_quest_older_than_x_days": 15,
         "clean_invasion_older_than_x_days": 15,
         "clean_pokemon_shiny_older_than_x_months": 3,
+        "clean_shiny_odds_older_than_x_months": 12,
         "clean_weather_older_than_x_days": 90,
         "partition_drop_batch": 2,
         "partition_drop_pause_seconds": 10
