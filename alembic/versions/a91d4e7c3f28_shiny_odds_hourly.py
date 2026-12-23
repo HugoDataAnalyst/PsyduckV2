@@ -6,6 +6,8 @@ Create Date: 2026-12-23 02:30:00.000000
 
 Filled from the Redis hourly counters by sql/tasks/shiny_odds_collector.py
 (SQL.store_sql_shiny_odds). local_hour is area-local, like the counters.
+whole_month = 1: a month's total from sql/utils/migrate_shiny_rates.py, with the
+month's first hour as local_hour.
 """
 from typing import Sequence, Union
 
@@ -26,10 +28,11 @@ def upgrade():
         pokemon_id  SMALLINT UNSIGNED NOT NULL,
         form        VARCHAR(15) CHARACTER SET ascii NOT NULL,
         timezone    VARCHAR(40) CHARACTER SET ascii NOT NULL,
+        whole_month TINYINT UNSIGNED NOT NULL DEFAULT 0,
         local_hour  DATETIME NOT NULL,
         total       INT UNSIGNED NOT NULL,
         shiny       INT UNSIGNED NOT NULL,
-        PRIMARY KEY (month_year, pokemon_id, form, timezone, local_hour)
+        PRIMARY KEY (month_year, pokemon_id, form, timezone, whole_month, local_hour)
     )
     ENGINE=InnoDB
     DEFAULT CHARSET=utf8mb4

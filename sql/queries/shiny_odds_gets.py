@@ -8,6 +8,9 @@ likeliest one instead of being reported as an average that mixes events in:
     timezones (each day's say is capped, so event days cannot drag it)
   * events: per timezone, stretches of local hours at other odds. Only days
     that do not fit the usual odds are read hour by hour
+
+Whole-month rows (sql/utils/migrate_shiny_rates.py) only add to the totals: a
+month mixes events and normal days, so it says nothing about the odds.
 """
 from __future__ import annotations
 
@@ -143,22 +146,22 @@ def odd_days(daily: Dict[tuple, Dict[tuple, tuple[int, int]]]) -> tuple[Dict[tup
     return usual, odd
 
 
-def build_rows(daily, usual, odd, hourly, timezone: Optional[str]) -> List[Dict[str, Any]]:
+def build_rows(daily, usual, odd, hourly, monthly, timezone: Optional[str]) -> List[Dict[str, Any]]:
     """
     hourly: (pokemon_id, form, timezone, day) -> [(local hour, total, shiny)].
+    monthly: (pokemon_id, form) -> [(timezone, total, shiny)], totals without hours.
     timezone: only count and list events of this one (None = all).
     """
     rows = []
-    for species in sorted(daily):
+    for species in sorted(daily.keys() | monthly.keys()):
         pokemon_id, form = species
-        usual_total = sum(t for t, _ in daily[species].values())
-        usual_shiny = sum(s for _, s in daily[species].values())
+        days_of = daily.get(species, {})
+        usual_shiny = sum(s for _, s in days_of.values())
         events = []
-        for tz, days in odd.get(species, {}).items():
-            for run_days in _consecutive_days(days):
+        for tz, odd_dates in odd.get(species, {}).items():
+            for run_days in _consecutive_days(odd_dates):
                 hours = sorted(h for d in run_days for h in hourly[(pokemon_id, form, tz, d)])
                 for event in find_events(hours, usual[species]):
-                    usual_total -= event["total"]
                     usual_shiny -= event["shiny"]
                     if not event["mixed"] and timezone in (None, tz):
                         events.append({
@@ -170,7 +173,8 @@ def build_rows(daily, usual, odd, hourly, timezone: Optional[str]) -> List[Dict[
                             "encounters": event["total"],
                             "shinies": event["shiny"],
                         })
-        counted = [c for (tz, _), c in daily[species].items() if timezone in (None, tz)]
+        counted = [c for (tz, _), c in days_of.items() if timezone in (None, tz)]
+        counted += [(t, s) for tz, t, s in monthly.get(species, []) if timezone in (None, tz)]
         if not counted:
             continue
         total, shiny = sum(t for t, _ in counted), sum(s for _, s in counted)
@@ -224,16 +228,21 @@ async def fetch_shiny_odds_range(
             params += clause_params
 
     daily: Dict[tuple, Dict[tuple, tuple[int, int]]] = defaultdict(dict)
+    monthly: Dict[tuple, List[tuple[str, int, int]]] = defaultdict(list)
     for r in await fetch_all(
         f"""
-        SELECT pokemon_id, form, timezone, DATE(local_hour) AS day, SUM(total) AS total, SUM(shiny) AS shiny
+        SELECT pokemon_id, form, timezone, whole_month, DATE(local_hour) AS day, SUM(total) AS total, SUM(shiny) AS shiny
         FROM shiny_odds_hourly
         WHERE {where}
-        GROUP BY pokemon_id, form, timezone, DATE(local_hour)
+        GROUP BY pokemon_id, form, timezone, whole_month, DATE(local_hour)
         """,
         params,
     ):
-        daily[(r["pokemon_id"], r["form"])][(r["timezone"], r["day"])] = (int(r["total"]), int(r["shiny"]))
+        species, total, shiny = (r["pokemon_id"], r["form"]), int(r["total"]), int(r["shiny"])
+        if r["whole_month"]:
+            monthly[species].append((r["timezone"], total, shiny))
+        else:
+            daily[species][(r["timezone"], r["day"])] = (total, shiny)
 
     # Off the event loop: with every species this is ~100k days
     usual, odd = await asyncio.to_thread(odd_days, daily)
@@ -247,14 +256,14 @@ async def fetch_shiny_odds_range(
             f"""
             SELECT pokemon_id, form, timezone, local_hour, total, shiny
             FROM shiny_odds_hourly
-            WHERE {where} AND {pid_sql} AND {day_sql}
+            WHERE {where} AND whole_month = 0 AND {pid_sql} AND {day_sql}
             """,
             params + pid_params + day_params,
         ):
             hourly[(r["pokemon_id"], r["form"], r["timezone"], r["local_hour"].date())].append(
                 (r["local_hour"], r["total"], r["shiny"]))
 
-    rows = await asyncio.to_thread(build_rows, daily, usual, odd, hourly, timezone)
+    rows = await asyncio.to_thread(build_rows, daily, usual, odd, hourly, monthly, timezone)
     if limit > 0:
         rows = rows[:limit]
     return {

@@ -5,13 +5,15 @@ Seeds six days of hourly counters for the test areas (Europe/Lisbon):
   species 1  1/512, with a 1/25 event yesterday 14h-17h
   species 2  too few shinies for odds
 and, straight in SQL, a second timezone where species 1 has a different event
-(1/128 all day, three days ago). Then checks the collected rows, that a Redis
+(1/128 all day, three days ago). Then migrates a shiny_username_rates history
+(migrate_shiny_rates) with an old month and a partly collected one, and checks the collected rows, that a Redis
 with lower counts does not lower them, and both shiny_rate_source modes.
 
   python test/check_shiny_odds.py
 """
 import json
 import os
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -41,6 +43,12 @@ def wait_collected(oldest, timeout=180):
             return
         time.sleep(2)
     raise TimeoutError("collector did not reach the oldest seeded hour")
+
+
+def migrate(*args):
+    p = subprocess.run(["docker", "exec", h.APP_CONTAINER, "python", "-m", "sql.utils.migrate_shiny_rates", *args],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
 
 
 def main() -> int:
@@ -93,11 +101,35 @@ def main() -> int:
         other_day = today - timedelta(days=3)
         for hour in (first + timedelta(hours=n) for n in range(24 * 6)):
             one_in = 128 if hour.date() == other_day.date() else 512
-            h.sql("INSERT INTO shiny_odds_hourly VALUES (%s, 1, '0', %s, %s, %s, %s)",
+            h.sql("INSERT INTO shiny_odds_hourly VALUES (%s, 1, '0', %s, 0, %s, %s, %s)",
                   (int(hour.strftime("%y%m")), OTHER_TZ, hour, PER_HOUR, PER_HOUR // one_in))
 
         res = api().json()
         check("usernames mode is the default", ("source" in res, res["rows"]), (False, 0))
+
+        # Username history: an old month (species 3), and the first seeded month
+        # with 1,000 encounters (10 shinies) from before the collected hours
+        old = (first.replace(day=1) - timedelta(days=40)).replace(day=1)
+        month = int(first.strftime("%y%m"))
+        total, shiny = h.sql("SELECT SUM(total), SUM(shiny) FROM shiny_odds_hourly WHERE month_year = %s AND pokemon_id = 1 AND timezone = %s",
+                             (month, TZ))[0]
+        area_ids = [h.sql_val("SELECT id FROM area_names WHERE name = %s", (a["name"],)) for a in AREAS[:2]]
+        for user, pid, is_shiny, area_id, month_year, n in (
+            ("a", 3, 0, area_ids[0], int(old.strftime("%y%m")), 300), ("b", 3, 0, area_ids[1], int(old.strftime("%y%m")), 195),
+            ("b", 3, 1, area_ids[1], int(old.strftime("%y%m")), 5),
+            ("a", 1, 0, area_ids[0], month, int(total - shiny) + 990), ("a", 1, 1, area_ids[0], month, int(shiny) + 10),
+        ):
+            h.sql("INSERT INTO shiny_username_rates (username, pokemon_id, form, shiny, area_id, month_year, total_count) "
+                  "VALUES (%s, %s, '0', %s, %s, %s, %s)", (user, pid, is_shiny, area_id, month_year, n))
+        extra = 0 if first.day == 1 else 1000     # a completely collected month is skipped
+        migrated = "SELECT month_year, pokemon_id, timezone, total, shiny FROM shiny_odds_hourly WHERE whole_month = 1 ORDER BY 1, 2"
+        want = [(int(old.strftime("%y%m")), 3, TZ, 500, 5)] + ([(month, 1, TZ, 1000, 10)] if extra else [])
+        migrate()
+        check("migration dry run writes nothing", list(h.sql(migrated)), [])
+        migrate("--apply")
+        check("migration", list(h.sql(migrated)), want)
+        migrate("--apply")
+        check("migration again changes nothing", list(h.sql(migrated)), want)
 
         config = json.loads(original)
         config["SQL"]["shiny_rate_source"] = "odds"
@@ -120,11 +152,14 @@ def main() -> int:
         one, two = res["data"]
         check("global usual odds", one["odds_one_in"], 512)
         check("global events", events(one), [sydney, lisbon])
-        check("global encounters", one["total_encounters"], PER_HOUR * (len(hours) + 24 * 6))
+        check("global encounters", one["total_encounters"], PER_HOUR * (len(hours) + 24 * 6) + extra)
+        history = api(start_time=old.strftime("%Y%m"), end_time=old.strftime("%Y%m"), pokemon_id="3").json()["data"][0]
+        check("history has totals but no odds", (history["total_encounters"], history["shiny_pct_pooled"], history["odds_one_in"], history["events"]),
+              (500, 1.0, None, []))
         check("too few shinies", (two["odds_one_in"], two["shiny_pct_pooled"], two["total_encounters"]), (None, 0.0, 20 * len(hours)))
         res = api(area=AREAS[5]["name"]).json()
         check("area answers for its timezone", (res["timezone"], events(res["data"][0]), res["data"][0]["total_encounters"]),
-              (TZ, [lisbon], PER_HOUR * len(hours)))
+              (TZ, [lisbon], PER_HOUR * len(hours) + extra))
         check("text format", api(response_format="text").status_code, 200)
         check("username filter refused", api(username="acct0001").status_code, 400)
         check("min_user_n refused", api(min_user_n=5).status_code, 400)

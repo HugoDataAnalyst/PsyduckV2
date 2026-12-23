@@ -70,16 +70,13 @@ class ShinyOddsCollector:
     async def _load_done(self):
         oldest = datetime.now(timezone.utc) - timedelta(hours=MAX_BACKFILL_HOURS + 24)
         rows = await fetch_all(
-            "SELECT DISTINCT timezone, local_hour FROM shiny_odds_hourly WHERE month_year >= %s",
+            "SELECT DISTINCT timezone, local_hour FROM shiny_odds_hourly WHERE month_year >= %s AND whole_month = 0",
             (int(oldest.strftime("%y%m")),),
         )
         self._done = {(r["timezone"], r["local_hour"]) for r in rows}
 
-    async def collect(self) -> tuple[int, int]:
-        """Store every finished hour still missing. Returns (hours, rows)."""
-        client = await RedisManager().check_redis_connection()
-        if not client:
-            raise RuntimeError("Redis not reachable")
+    async def pending(self) -> list[tuple[str, list[str], datetime]]:
+        """(timezone, areas, local hour) still to collect, newest first."""
         if self._done is None:
             await self._load_done()
 
@@ -91,17 +88,28 @@ class ShinyOddsCollector:
 
         back = min(AppConfig.counter_pokemon_hourly_retention_hours or MAX_BACKFILL_HOURS, MAX_BACKFILL_HOURS)
         utc_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0, tzinfo=None)
-        hours = rows = 0
-        for ago in range(1, back + 1):      # newest first
+        todo = []
+        for ago in range(1, back + 1):
             for tz, areas in zones.items():
                 hour = utc_hour + timedelta(hours=offsets[tz] - ago)
-                if ago > RECHECK_HOURS and (tz, hour) in self._done:
-                    continue
-                rows += await _collect_hour(client, tz, areas, hour)
-                self._done.add((tz, hour))
-                hours += 1
+                if ago <= RECHECK_HOURS or (tz, hour) not in self._done:
+                    todo.append((tz, areas, hour))
+        return todo
+
+    async def collect(self) -> tuple[int, int]:
+        """Store every finished hour still missing. Returns (hours, rows)."""
+        client = await RedisManager().check_redis_connection()
+        if not client:
+            raise RuntimeError("Redis not reachable")
+        todo = await self.pending()
+        rows = 0
+        for tz, areas, hour in todo:
+            written = await _collect_hour(client, tz, areas, hour)
+            self._done.add((tz, hour))
+            rows += written
+            if written:
                 await asyncio.sleep(BACKFILL_PAUSE_S)
-        return hours, rows
+        return len(todo), rows
 
     async def _loop(self):
         while True:
