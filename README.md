@@ -413,16 +413,17 @@ Use `usernames` to compare accounts, `odds` to know the real chance of a shiny.
 
 ### How `odds` works
 
-The game uses a few fixed odds: powers of two (1/512, 1/128, ...) and 1/25 on Community Days. PsyduckV2 finds the one that fits each species' usual days, then looks hour by hour at the days that do not fit. Events are found per timezone, because they start at local time. A month with a Community Day then looks like this, instead of one average that was never the real rate:
+The game uses a few fixed odds: powers of two (1/512, 1/128, ...), 1/25 on Community Days and 1/20 for some legendaries. PsyduckV2 finds the one that fits each species' usual days, then looks hour by hour at the days that do not fit. Events are found per timezone, because they start at local time. A month with a Community Day then looks like this, instead of one average that was never the real rate:
 
 ```json
 {
   "pokemon_id": 816,
   "form": "3155",
   "odds_one_in": 512,
+  "odds_confidence": "high",
   "events": [
     {"timezone": "Europe/Lisbon", "start": "2026-12-13 14:00", "end": "2026-12-13 17:00", "odds_one_in": 25,
-     "shiny_pct": 3.9783, "encounters": 935483, "shinies": 37216}
+     "odds_confidence": "high", "shiny_pct": 3.9783, "encounters": 935483, "shinies": 37216}
   ],
   "shiny_pct_pooled": 1.1239,
   "total_encounters": 4317816,
@@ -432,7 +433,8 @@ The game uses a few fixed odds: powers of two (1/512, 1/128, ...) and 1/25 on Co
 }
 ```
 
-- `odds_one_in` is `null` under 30 shinies: not enough to tell.
+- `odds_confidence` says how far to trust `odds_one_in`: `high`, or `low` when it is a best guess that may be wrong (under 30 shinies, or two odds fit about as well). Under 10 shinies both are `null`.
+- The usual `odds_one_in` comes from everything stored (`clean_shiny_odds_older_than_x_months`), whatever months are asked for, and is refreshed hourly. `events` and the totals cover only the months asked for.
 - `shiny_pct_pooled` is still the plain average, as in `usernames`. The two `null` fields need accounts, which this source does not store.
 - An event in only a few areas of a big timezone can go unnoticed.
 

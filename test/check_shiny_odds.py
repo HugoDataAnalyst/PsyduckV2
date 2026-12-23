@@ -4,6 +4,8 @@ Shiny odds: Redis hourly counters -> shiny_odds_hourly -> /api/sql/get_shiny_rat
 Seeds six days of hourly counters for the test areas (Europe/Lisbon):
   species 1  1/512, with a 1/25 event yesterday 14h-17h
   species 2  too few shinies for odds
+  species 4  only seen on the event day: 1/512 with the same event
+  species 5  40 shinies halfway between 1/512 and 1/1024: a guess
 and, straight in SQL, a second timezone where species 1 has a different event
 (1/128 all day, three days ago). Then migrates a shiny_username_rates history
 (migrate_shiny_rates) with an old month and a partly collected one, and checks the collected rows, that a Redis
@@ -32,7 +34,7 @@ PER_HOUR = 51200
 
 
 def api(**params):
-    return httpx.get(API, params={"start_time": START, "end_time": END, "pokemon_id": "1,2", **params}, timeout=60)
+    return httpx.get(API, params={"start_time": START, "end_time": END, "pokemon_id": "1,2,4,5", **params}, timeout=60)
 
 
 def wait_collected(oldest, timeout=180):
@@ -84,6 +86,12 @@ def main() -> int:
                     key = f"counter:pokemon_hourly:{a['name']}:{hour:%Y%m%d%H}"
                     pipe.hset(key, mapping={"1:0:total": PER_HOUR // 2, "1:0:shiny": PER_HOUR // one_in // 2,
                                             "1:0:iv100": 7, "2:5:total": 10})
+                    if hour.date() == event_day.date():
+                        pipe.hset(key, mapping={"4:0:total": PER_HOUR // 2, "4:0:shiny": PER_HOUR // one_in // 2})
+                if hour >= hours[0] + timedelta(hours=100):
+                    continue
+                pipe.hset(f"counter:pokemon_hourly:{AREAS[0]['name']}:{hour:%Y%m%d%H}",
+                          mapping={"5:0:total": 290, "5:0:shiny": int(hour.hour % 5 < 2)})
             pipe.execute()
         h.restart_app()
         wait_collected(first)
@@ -149,14 +157,16 @@ def main() -> int:
         def events(row):
             return [(e["timezone"], e["start"], e["end"], e["odds_one_in"]) for e in row["events"]]
         res = api(area="global").json()
-        one, two = res["data"]
-        check("global usual odds", one["odds_one_in"], 512)
+        one, two, four, five = res["data"]
+        check("global usual odds", (one["odds_one_in"], one["odds_confidence"]), (512, "high"))
+        check("event day only", (four["odds_one_in"], four["odds_confidence"], events(four)), (512, "high", [lisbon]))
+        check("a guess is marked", (five["total_shinies"] >= 30, five["odds_confidence"], five["events"]), (True, "low", []))
         check("global events", events(one), [sydney, lisbon])
         check("global encounters", one["total_encounters"], PER_HOUR * (len(hours) + 24 * 6) + extra)
         history = api(start_time=old.strftime("%Y%m"), end_time=old.strftime("%Y%m"), pokemon_id="3").json()["data"][0]
         check("history has totals but no odds", (history["total_encounters"], history["shiny_pct_pooled"], history["odds_one_in"], history["events"]),
               (500, 1.0, None, []))
-        check("too few shinies", (two["odds_one_in"], two["shiny_pct_pooled"], two["total_encounters"]), (None, 0.0, 20 * len(hours)))
+        check("too few shinies", (two["odds_one_in"], two["odds_confidence"], two["shiny_pct_pooled"], two["total_encounters"]), (None, None, 0.0, 20 * len(hours)))
         res = api(area=AREAS[5]["name"]).json()
         check("area answers for its timezone", (res["timezone"], events(res["data"][0]), res["data"][0]["total_encounters"]),
               (TZ, [lisbon], PER_HOUR * len(hours) + extra))
