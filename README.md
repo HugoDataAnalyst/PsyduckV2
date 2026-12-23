@@ -177,6 +177,7 @@ Each run reports the app's CPU per 1,000 messages, POST latency (p50/p95/max) an
 | `python check_incremental_backup.py` | Incremental Redis → MySQL backups leave MySQL identical to Redis, across time zones (stops the test app while it runs) |
 | `python check_reencode_hashes.py` | `reencode_hashes` shrinks closed counter hashes without changing a value |
 | `python check_repair_weekly_totals.py` | `repair_weekly_totals` restores exactly what a mid-week Redis wipe took |
+| `python check_shiny_odds.py` | Hourly counters end up in `shiny_odds_hourly`, `odds` mode finds the usual odds and each timezone's events, and `migrate_shiny_rates` counts nothing twice. Starts a fresh stack, switches the source in `test/config.json` (put back at the end) and removes the stack |
 | `python check_health.py` | `/health` answers ok / degraded / down (stale webhooks, shedding, a stuck buffer, Redis stopped) with the right HTTP code, and the app container reports healthy |
 | `python check_s2biomes_endpoints.py` | The S2Biomes endpoints (`/api/s2biomes/spawns`, `/weather`, `/days`) return exactly the stored rows: paging, since/until windows, weather, refusals; cell geography from the webhook (several spawnpoints of one S2 level-16 cell in one row, first sighting, unchanged re-send, change row), `/geography`, `/geography_changes`, and the migration carrying per-spawnpoint geography over to cells |
 
@@ -259,9 +260,9 @@ Controls which event types are persisted to MySQL long-term storage.
 | Key | Default | Description |
 |-----|---------|-------------|
 | `store_sql_pokemon_aggregation` | `true` | Write Pokemon IV events to partitioned SQL tables |
-| `store_sql_pokemon_shiny` | `true` | Write shiny username events to SQL (`shiny_username_rates`): shiny rates per account and area |
-| `store_sql_shiny_odds` | `false` | Write encounters and shinies per timezone, species and hour to `shiny_odds_hourly`, summed once an hour from the Redis counters. Far fewer writes than the username table. The first start fills in the hours still in Redis (`counter_pokemon_hourly` retention, up to 60 days) |
-| `shiny_rate_source` | `usernames` | What `/api/sql/get_shiny_rate_data` answers from. `usernames`: measured rate per species, with the `username` and `min_user_n` filters. `odds`: the game's odds, `odds_one_in` (usual) plus `events` (Community Days and other boosts, with their local hours per timezone); an area answers for its whole timezone, the username filters return 400 and `users_contributing`/`shiny_pct_macro` are `null`. Both tables can be stored at once; keep the one you select enabled |
+| `store_sql_pokemon_shiny` | `true` | Store shiny counts per account (`shiny_username_rates`). See [Shiny rates](#shiny-rates) |
+| `store_sql_shiny_odds` | `false` | Store shiny counts per timezone and hour (`shiny_odds_hourly`). See [Shiny rates](#shiny-rates) |
+| `shiny_rate_source` | `usernames` | Which of the two `/api/sql/get_shiny_rate_data` answers from: `usernames` or `odds`. Keep its table stored. See [Shiny rates](#shiny-rates) |
 | `store_sql_raid_aggregation` | `true` | Write raid events to SQL |
 | `store_sql_quest_aggregation` | `true` | Write quest events to SQL |
 | `store_sql_invasion_aggregation` | `true` | Write invasion events to SQL |
@@ -392,6 +393,64 @@ How long Redis keeps daily counter keys (one key per day per area, aggregated fr
 | Key | Default | Description |
 |-----|---------|-------------|
 | `cleanup_interval_seconds` | `1800` | How often the background task scans and removes expired Redis keys |
+
+## Shiny rates
+
+`GET /api/sql/get_shiny_rate_data` can answer from two sources. Choose one with `SQL.shiny_rate_source` in `config/config.json`:
+
+| | `usernames` (default) | `odds` |
+|---|---|---|
+| Answers with | The measured average over the months asked for, events included | The game's actual odds: the usual ones, plus each event with its own odds and hours |
+| Detail | Per account and area | Per timezone, hour by hour |
+| Filter by account (`username`, `min_user_n`) | Yes | No, returns 400 |
+| Filter by `area` | That area only | The whole timezone the area is in |
+| Stored by | `store_sql_pokemon_shiny` | `store_sql_shiny_odds` |
+| Table | `shiny_username_rates` | `shiny_odds_hourly` |
+| Database writes | High: a row per account, species and area, updated on every flush | Very low: summed once an hour from the Redis counters |
+| Kept for | `clean_pokemon_shiny_older_than_x_months` | `clean_shiny_odds_older_than_x_months` |
+
+Use `usernames` to compare accounts, `odds` to know the real chance of a shiny.
+
+### How `odds` works
+
+The game uses a few fixed odds: powers of two (1/512, 1/128, ...) and 1/25 on Community Days. PsyduckV2 finds the one that fits each species' usual days, then looks hour by hour at the days that do not fit. Events are found per timezone, because they start at local time. A month with a Community Day then looks like this, instead of one average that was never the real rate:
+
+```json
+{
+  "pokemon_id": 816,
+  "form": "3155",
+  "odds_one_in": 512,
+  "events": [
+    {"timezone": "Europe/Lisbon", "start": "2026-12-13 14:00", "end": "2026-12-13 17:00", "odds_one_in": 25,
+     "shiny_pct": 3.9783, "encounters": 935483, "shinies": 37216}
+  ],
+  "shiny_pct_pooled": 1.1239,
+  "total_encounters": 4317816,
+  "total_shinies": 48530,
+  "shiny_pct_macro": null,
+  "users_contributing": null
+}
+```
+
+- `odds_one_in` is `null` under 30 shinies: not enough to tell.
+- `shiny_pct_pooled` is still the plain average, as in `usernames`. The two `null` fields need accounts, which this source does not store.
+- An event in only a few areas of a big timezone can go unnoticed.
+
+### Switching to `odds`
+
+1. Set `"store_sql_shiny_odds": true` and restart. The hours still in Redis (`retention_hours.counter_pokemon_hourly`, up to 60 days) are filled in on their own, in the background. The log says `✨ Shiny odds: ...` when done.
+2. Optional: bring over older history from `shiny_username_rates`:
+
+   ```bash
+   python -m sql.utils.migrate_shiny_rates            # shows what it would store
+   python -m sql.utils.migrate_shiny_rates --apply
+   ```
+
+   That table only knows months, so its history adds to `total_encounters`, `total_shinies` and `shiny_pct_pooled`, but not to `odds_one_in` or `events`. The old table is only read, hours already collected are not counted twice, and it can be run again.
+3. Set `"shiny_rate_source": "odds"` and restart.
+4. To save the writes, set `"store_sql_pokemon_shiny": false`. Do this after step 2.
+
+Both tables can be stored at the same time, so you can compare them and switch back. Months in which `store_sql_pokemon_shiny` was off stay missing from `usernames`.
 
 ## Health checks
 
