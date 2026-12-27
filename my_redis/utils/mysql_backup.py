@@ -23,11 +23,12 @@ Performance:
 import asyncio
 import uuid
 import json
+import time
 from functools import lru_cache
 from datetime import datetime, timedelta, timezone
 import config as AppConfig
 from utils.logger import logger
-from sql.connect_db import execute, executemany, fetch_val, stream_rows
+from sql.connect_db import execute, executemany, fetch_all, fetch_val
 
 # ── Key patterns to back up ───────────────────────────────────────────────────
 
@@ -579,11 +580,21 @@ async def set_meta(name: str, value: str | None) -> None:
     )
 
 
-async def mint_dataset_id(client, dataset_id: str | None = None) -> str:
-    """Tag the current Redis data with a dataset id and record it as the backup's source."""
+async def mint_dataset_id(client, dataset_id: str | None = None, restore: str | None = None) -> str:
+    """
+    Tag the current Redis data with a dataset id and record it as the backup's
+    source. restore: state of the restore this data still needs (new_restore()),
+    set together with the id so neither can exist without the other.
+    """
     dataset_id = dataset_id or uuid.uuid4().hex
     await set_backup_dataset_id(dataset_id)
-    await client.set(DATASET_KEY, dataset_id)
+    async with client.pipeline(transaction=True) as pipe:
+        pipe.set(DATASET_KEY, dataset_id)
+        if restore:
+            pipe.set(RESTORE_KEY, restore)
+        else:
+            pipe.delete(RESTORE_KEY)
+        await pipe.execute()
     return dataset_id
 
 
@@ -601,77 +612,105 @@ async def first_data_key(client) -> str | None:
 
 
 # ── Restore (merge) ───────────────────────────────────────────────────────────
+#
+# A restore adds counts, so no row may be applied twice - not after a crash,
+# and not when a command times out after Redis already ran it (redis-py sends
+# it again on its own). Its state (table, last key done, which rows) therefore
+# lives in Redis under RESTORE_KEY and moves in the same atomic script that
+# applies a batch: a repeated batch finds the state already moved and does
+# nothing, and an interrupted restore resumes after the last batch applied. If
+# Redis loses its data, the state goes with it and the restore starts over.
 
-async def _merge_rows(client, rows, only_absent: bool = False) -> tuple[int, int]:
+RESTORE_KEY = "psyduckv2:restore"
+_RESTORE_TABLES = ("redis_counter_backup", "redis_timeseries_backup")
+_RESTORE_BATCH_BYTES = 256 * 1024   # per script call: Redis serves nothing else while one runs
+
+# KEYS: RESTORE_KEY, then the rows' keys. ARGV: state before, state after, only_absent, then the rows' JSON
+#   key absent  -> HSET the backed-up hash (restores it)
+#   key present -> HINCRBY each field: counts from before a Redis restart are
+#                  added to counts written since. Every backed-up family is a
+#                  pure counter, so the two never overlap. Skipped if only_absent
+_RESTORE_SCRIPT = """
+local state = redis.call('GET', KEYS[1])
+if state == ARGV[2] then return {0, 0} end
+if state ~= ARGV[1] then return redis.error_reply('restore state changed') end
+local restored, merged = 0, 0
+for i = 2, #KEYS do
+    local data = cjson.decode(ARGV[i + 2])
+    if redis.call('EXISTS', KEYS[i]) == 0 then
+        local args = {}
+        for field, value in pairs(data) do
+            args[#args + 1] = field
+            args[#args + 1] = value
+            if #args == 1000 then
+                redis.call('HSET', KEYS[i], unpack(args))
+                args = {}
+            end
+        end
+        if #args > 0 then redis.call('HSET', KEYS[i], unpack(args)) end
+        restored = restored + 1
+    elseif ARGV[3] == '0' then
+        for field, value in pairs(data) do redis.call('HINCRBY', KEYS[i], field, value) end
+        merged = merged + 1
+    end
+end
+redis.call('SET', KEYS[1], ARGV[2])
+return {restored, merged}
+"""
+
+
+def new_restore(older_than_s: int | None = None, only_absent: bool = False) -> str:
     """
-    Merge backup rows into Redis without ever overwriting a live value:
-      key absent  -> HSET the backed-up hash (restores it)
-      key present -> HINCRBY each backed-up field: counts from before a Redis
-                     restart are added to counts written since. Every backed-up
-                     family is a pure counter, so the two never overlap.
-                     Skipped entirely when only_absent is set.
-    Returns (keys_restored, keys_merged).
+    State of a restore that has not started.
+
+    older_than_s limits it to rows last backed up more than that many seconds
+    ago - i.e. before the current Redis process started. Newer rows were taken
+    from this same Redis, so their counts are already live and merging them
+    would count them twice.
     """
-    parsed = []
-    for row in rows:
-        data = row["hash_data"]
-        if isinstance(data, (str, bytes)):
-            data = json.loads(data)
-        if data:
-            parsed.append((row["redis_key"], data))
-    if not parsed:
-        return 0, 0
+    before = None if older_than_s is None else int(time.time()) - int(older_than_s)
+    return json.dumps({"table": _RESTORE_TABLES[0], "after": "", "before": before, "only_absent": only_absent})
 
-    async with client.pipeline(transaction=False) as pipe:
-        for key, _ in parsed:
-            pipe.exists(key)
-        present = await pipe.execute()
 
-    restored = merged = 0
-    async with client.pipeline(transaction=False) as pipe:
-        for (key, data), is_present in zip(parsed, present):
-            if is_present:
-                if only_absent:
+async def pending_restore(client) -> str | None:
+    """State of a restore that has not finished, if any."""
+    return await client.get(RESTORE_KEY)
+
+
+async def run_restore(client, state: str) -> None:
+    """Merge the MySQL backup into Redis from `state` on, until done."""
+    progress = json.loads(state)
+    for table in _RESTORE_TABLES[_RESTORE_TABLES.index(progress["table"]):]:
+        if table != progress["table"]:
+            progress.update(table=table, after="")
+            state = json.dumps(progress)
+            await client.set(RESTORE_KEY, state)
+        restored = merged = 0
+        while True:
+            # Pages, not one long result set: a stream abandoned half way is
+            # read to its end before its connection can be used again
+            sql = f"SELECT redis_key, hash_data FROM {table} FORCE INDEX (PRIMARY) WHERE redis_key > %s"
+            params = [progress["after"]]
+            if progress["before"] is not None:
+                sql += " AND backed_up_at < NOW() - INTERVAL %s SECOND"
+                params.append(int(time.time()) - progress["before"])
+            rows = await fetch_all(f"{sql} ORDER BY redis_key LIMIT {_CHUNK_SIZE}", params)
+            if not rows:
+                break
+            batch, size = [], 0
+            for i, row in enumerate(rows):
+                batch.append(row)
+                size += len(row["hash_data"])
+                if size < _RESTORE_BATCH_BYTES and i + 1 < len(rows):
                     continue
-                for field, value in data.items():
-                    pipe.hincrby(key, field, int(value))
-                merged += 1
-            else:
-                pipe.hset(key, mapping=data)
-                restored += 1
-        await pipe.execute()
-    return restored, merged
-
-
-async def _merge_table(client, table: str, older_than_s: int | None, only_absent: bool) -> tuple[int, int]:
-    """
-    Stream a backup table (bounded memory) and merge it into Redis.
-
-    older_than_s limits the merge to rows last backed up more than that many
-    seconds ago - i.e. before the current Redis process started. Newer rows
-    were taken from this same Redis, so their counts are already live and
-    merging them would count them twice.
-    """
-    sql, params = f"SELECT redis_key, hash_data FROM {table}", None
-    if older_than_s is not None:
-        sql += " WHERE backed_up_at < NOW() - INTERVAL %s SECOND"
-        params = (int(older_than_s),)
-    restored = merged = 0
-    async for rows in stream_rows(sql, params, batch=_CHUNK_SIZE):
-        r, m = await _merge_rows(client, rows, only_absent)
-        restored += r
-        merged += m
-        await asyncio.sleep(0)   # keep the event loop responsive during long restores
-    return restored, merged
-
-
-async def restore_counters(client, older_than_s: int | None = None, only_absent: bool = False) -> tuple[int, int]:
-    restored, merged = await _merge_table(client, "redis_counter_backup", older_than_s, only_absent)
-    logger.info("Redis restore: {} counter keys restored from MySQL, {} merged into live keys", restored, merged)
-    return restored, merged
-
-
-async def restore_timeseries(client, older_than_s: int | None = None, only_absent: bool = False) -> tuple[int, int]:
-    restored, merged = await _merge_table(client, "redis_timeseries_backup", older_than_s, only_absent)
-    logger.info("Redis restore: {} timeseries keys restored from MySQL, {} merged into live keys", restored, merged)
-    return restored, merged
+                progress["after"] = row["redis_key"]
+                done = json.dumps(progress)
+                r, m = await client.eval(
+                    _RESTORE_SCRIPT, len(batch) + 1, RESTORE_KEY, *(b["redis_key"] for b in batch),
+                    state, done, int(progress["only_absent"]), *(b["hash_data"] for b in batch))
+                restored += r
+                merged += m
+                state, batch, size = done, [], 0
+        what = "counter" if table == _RESTORE_TABLES[0] else "timeseries"
+        logger.info("Redis restore: {} {} keys restored from MySQL, {} merged into live keys", restored, what, merged)
+    await client.delete(RESTORE_KEY)
