@@ -67,6 +67,7 @@ def build_default_cleaner() -> PeriodicCleaner:
       - clean_invasion_older_than_x_days
       - clean_weather_older_than_x_days
       - clean_pokemon_shiny_older_than_x_months  (monthly)
+      - clean_shiny_odds_older_than_x_months  (monthly)
     """
     cleaner = PeriodicCleaner(interval_sec=12 * 60 * 60, initial_jitter_s=10.0)  # run twice a day by default
 
@@ -158,6 +159,23 @@ def build_default_cleaner() -> PeriodicCleaner:
             AppConfig.store_sql_pokemon_shiny,
             "pokemon_shiny_rates_monthly",
             shiny_monthly,
+        )
+
+    def shiny_odds_monthly():
+        async def _run():
+            return await clean_monthly_partitions(
+                table="shiny_odds_hourly",
+                column="month_year",
+                keep_months=AppConfig.clean_shiny_odds_older_than_x_months,
+                dry_run=False,
+            )
+        return _run
+
+    if not _skip_if_nonpositive(AppConfig.clean_shiny_odds_older_than_x_months, "months", "shiny_odds_monthly"):
+        _maybe_add(
+            AppConfig.store_sql_shiny_odds,
+            "shiny_odds_monthly",
+            shiny_odds_monthly,
         )
 
     return cleaner

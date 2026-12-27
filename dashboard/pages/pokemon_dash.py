@@ -1708,7 +1708,7 @@ def update_visuals(data, search_term, sort, page, heatmap_data, lang, mode, sour
                 html.Td(name_cell, style=cell_style),
                 html.Td(shiny_display, style=cell_style),
                 html.Td(f"{int(r.get('total_encounters', 0)):,}", style=cell_style),
-                html.Td(f"{int(r.get('users_contributing', 0)):,}", style=cell_style),
+                html.Td(f"{int(r.get('users_contributing') or 0):,}", style=cell_style),
             ]))
 
         # Pagination controls

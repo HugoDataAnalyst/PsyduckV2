@@ -25,6 +25,7 @@ from my_redis.queries.gets.quests.quest_timeseries_retrieval import QuestTimeSer
 from sql.tasks.golbat_pokestops import GolbatSQLPokestops
 from sql.queries.pokemon_gets import HeatmapFilters, fetch_pokemon_heatmap_range
 from sql.queries.pokemon_shiny_gets import fetch_shiny_rates_range
+from sql.queries.shiny_odds_gets import fetch_shiny_odds_range
 from sql.queries.raid_gets import RaidFilters, fetch_raids_range
 from sql.queries.invasion_gets import InvasionFilters, fetch_invasions_range
 from sql.queries.quest_gets import QuestItemFilters, QuestMonFilters, fetch_quests_range
@@ -1106,17 +1107,29 @@ async def get_shiny_rate_data(
         raise HTTPException(status_code=400, detail=f"❌ Invalid time format: {e}")
 
     try:
-        result = await fetch_shiny_rates_range(
-            start_month_date=start_month_date,
-            end_month_date=end_month_date,
-            area_name=area,
-            usernames_csv=username,
-            pokemon_id=pokemon_id,
-            form=form,
-            min_user_n=int(min_user_n or 0),
-            limit=int(limit or 0),
-            concurrency=int(concurrency or 4),
-        )
+        if AppConfig.shiny_rate_source == "odds":
+            result = await fetch_shiny_odds_range(
+                start_month_date=start_month_date,
+                end_month_date=end_month_date,
+                area_name=area,
+                usernames_csv=username,
+                pokemon_id=pokemon_id,
+                form=form,
+                min_user_n=int(min_user_n or 0),
+                limit=int(limit or 0),
+            )
+        else:
+            result = await fetch_shiny_rates_range(
+                start_month_date=start_month_date,
+                end_month_date=end_month_date,
+                area_name=area,
+                usernames_csv=username,
+                pokemon_id=pokemon_id,
+                form=form,
+                min_user_n=int(min_user_n or 0),
+                limit=int(limit or 0),
+                concurrency=int(concurrency or 4),
+            )
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=f"❌ {ve}")
     except Exception as e:

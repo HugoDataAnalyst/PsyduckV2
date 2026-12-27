@@ -189,6 +189,7 @@ class KojiGeofences:
 
             # Timezone offset via centroid
             offset = 0
+            tz_str = None
             try:
                 c = shp.centroid
                 tz_str = cls.tf.timezone_at(lng=c.x, lat=c.y)
@@ -206,6 +207,7 @@ class KojiGeofences:
                 "id": area_obj.id,
                 "name": name,
                 "offset": offset,       # integer hours
+                "timezone": tz_str or "UTC",
                 "coordinates": coords_to_store,
                 "geometry_type": "Polygon",
             })
