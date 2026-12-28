@@ -8,6 +8,14 @@ Against Redis db 3 and the backup tables of the test stack:
   2. shutdown half way: no final backup over the good rows, then resumed
   3. Redis loses its data half way: the restore starts over
   4. stop() during a backup cycle: the cycle ends before the final backup starts
+  5. commands of a finished restore reach Redis again, late
+  6. Redis restarts empty in the middle of a backup: before a chunk is read, and
+     while one is being written
+  7. MySQL is down at startup: startup goes on, the restore follows
+  8. shutdown with a restore still to do: finished first, then backed up
+  9. rows that cannot be applied, and Redis out of memory half way
+ 10. first run: MySQL or Redis fails while the restore is being set up
+ 11. the maintenance tools refuse to write while a restore is unfinished
 Redis must end up with exactly backup + live counts every time.
 
   python test/check_restore_resume.py         (stops the test app while it runs)
@@ -38,6 +46,7 @@ from my_redis.utils import mysql_backup as mb, redis_backup_service as svc  # no
 logger.remove()
 warnings.filterwarnings("ignore", module="aiomysql")
 rng = random.Random(7)
+FRESH = f"counter:raid_daily:Fresh:{date.today() - timedelta(days=2):%Y%m%d}"
 failures = []
 
 
@@ -48,25 +57,26 @@ def check(label, ok, detail=""):
 
 
 def make_rows():
-    counters = {f"counter:pokemon_daily:Área {i % 40}:{date(2026, 1, 1) + timedelta(days=i // 40):%Y%m%d}":
-                {f"{p}:0:total": str(rng.randint(1, 10 ** 6)) for p in range(rng.choice((3, 50, 900)))}
-                for i in range(2500)}
+    counters = {f"counter:pokemon_daily:Área {i % 60}:{date.today() - timedelta(days=i // 60):%Y%m%d}":
+                {f"{p}:0:total": str(rng.randint(1, 10 ** 6)) for p in range(rng.choice((3, 50, 600)))}
+                for i in range(1200)}
     series = {f"ts:pokemon:total:Area{i % 40}:{i}:0": {str(1790000000 + 60 * m): str(rng.randint(1, 50)) for m in range(20)}
-              for i in range(2500)}
+              for i in range(1200)}
     return counters, series
 
 
 async def seed(client, rows, live):
     """Backup rows taken an hour ago, a Redis that has lost them and refilled a little since."""
     await client.flushdb()
+    hour_ago = await db.fetch_val("SELECT NOW() - INTERVAL 1 HOUR")
     for table, data in zip(mb._RESTORE_TABLES, rows):
         await db.execute(f"DELETE FROM {table}")
         items = list(data.items())
         for i in range(0, len(items), 500):
-            await db.executemany(f"INSERT INTO {table} (redis_key, hash_data, backed_up_at) VALUES (%s, %s, NOW() - INTERVAL 1 HOUR)",
-                                 [(k, json.dumps(v)) for k, v in items[i:i + 500]])
+            await db.executemany(f"INSERT INTO {table} (redis_key, hash_data, backed_up_at) VALUES (%s, %s, %s)",
+                                 [(k, json.dumps(v), hour_ago) for k, v in items[i:i + 500]])
     # a row backed up from this same Redis: already live, must not be merged
-    await db.execute("INSERT INTO redis_counter_backup (redis_key, hash_data) VALUES ('counter:raid_daily:Fresh:20261225', '{\"1:total\": \"5\"}')")
+    await db.execute("INSERT INTO redis_counter_backup (redis_key, hash_data) VALUES (%s, '{\"1:total\": \"5\"}')", (FRESH,))
     async with client.pipeline(transaction=False) as pipe:
         for k, fields in live.items():
             pipe.hset(k, mapping=fields)
@@ -110,10 +120,12 @@ async def main() -> int:
     live = {k: dict(list(v.items())[:2]) for r in rows for k, v in list(r.items())[::7]}
     real_eval = client.eval
     calls = {"n": 0, "lost": 0, "applied": 0}
+    sent = []
 
     # 1. random timeouts, live traffic
     async def flaky_eval(*args):
         calls["n"] += 1
+        sent.append((real_eval, args))
         dice = rng.random()
         if dice < 0.15:
             calls["lost"] += 1
@@ -139,8 +151,16 @@ async def main() -> int:
             traffic[k][next(iter(traffic[k]))] += 1
             await asyncio.sleep(0)
 
+    def remember(command):
+        async def send(*args):
+            sent.append((command, args))
+            return await command(*args)
+        return send
+
     await seed(client, rows, live)
     client.eval = flaky_eval
+    real_set, real_delete = client.set, client.delete
+    client.set, client.delete = remember(real_set), remember(real_delete)
     task = asyncio.create_task(writer())
     results = []
     while True:
@@ -151,7 +171,7 @@ async def main() -> int:
             results.append("gave up")       # the next backup cycle tries again
     stop_traffic.set()
     await task
-    client.eval = real_eval
+    client.eval, client.set, client.delete = real_eval, real_set, real_delete
     want = total(rows, live)
     for k, fields in traffic.items():
         for f, v in fields.items():
@@ -162,7 +182,20 @@ async def main() -> int:
     check("restore marked finished", await mb.pending_restore(client) is None)
     check("then nothing left to restore", await svc.reconcile_with_backup(client, "test") == "skip:same-dataset")
 
+    # 5. late duplicates
+    before = await content(client)
+    unchanged = True
+    for command, args in sent:
+        try:
+            await command(*args)
+        except redis.exceptions.ResponseError:
+            pass
+        unchanged = unchanged and await mb.pending_restore(client) is None
+    check("late duplicates change nothing", unchanged and await content(client) == before,
+          f"{len(sent)} commands sent again")
+
     # 2. shutdown half way
+    svc._SHUTDOWN_RESTORE_S = 0.5
     async def slow_eval(*args):
         await asyncio.sleep(0.02)
         return await real_eval(*args)
@@ -172,7 +205,7 @@ async def main() -> int:
         client.eval = slow_eval
         service = svc.RedisBackupService(manager, interval=0)
         await service.start()
-        while len(await client.keys("counter:*")) < 1200:
+        while len(await client.keys("counter:*")) < 500:
             await asyncio.sleep(0.05)
         return service
 
@@ -194,7 +227,7 @@ async def main() -> int:
     client.eval = real_eval
     await client.flushdb()
     check("data lost half way: starts over", await svc.reconcile_with_backup(client, "startup") == "restored")
-    want = total(rows, {"counter:raid_daily:Fresh:20261225": {"1:total": "5"}})   # empty Redis: every row is missing
+    want = total(rows, {FRESH: {"1:total": "5"}})   # empty Redis: every row is missing
     check("started over: every count exact", await content(client) == want)
 
     # 4. stop() during a cycle
@@ -210,7 +243,7 @@ async def main() -> int:
         finally:
             events.append(f"end{n}")
     mb.MySQLBackup.counters = staticmethod(counters)
-    await client.hincrby("counter:raid_daily:Fresh:20261225", "1:total", 1)
+    await client.hincrby(FRESH, "1:total", 1)
     service = svc.RedisBackupService(manager, interval=0)
     await service.start()
     while not events:
@@ -220,8 +253,214 @@ async def main() -> int:
     check("stop() ends the running cycle first", events == ["start0", "end0", "start1", "end1"],
           f"{events} in {time.perf_counter() - t0:.1f}s")
     check("final backup written", json.loads(await db.fetch_val(
-        "SELECT hash_data FROM redis_counter_backup WHERE redis_key = 'counter:raid_daily:Fresh:20261225'")) == {"1:total": "6"})
+        "SELECT hash_data FROM redis_counter_backup WHERE redis_key = %s", (FRESH,))) == {"1:total": "6"})
 
+    mb.MySQLBackup.counters = staticmethod(real_counters)
+    svc._SHUTDOWN_RESTORE_S = 60
+
+    async def backup_rows():
+        out = {}
+        for table in mb._RESTORE_TABLES:
+            for r in await db.fetch_all(f"SELECT redis_key, hash_data FROM {table}"):
+                out[r["redis_key"]] = {f: int(v) for f, v in json.loads(r["hash_data"]).items()}
+        return out
+
+    async def redis_restarts():
+        await client.flushdb()
+        async with client.pipeline(transaction=False) as pipe:
+            for k, fields in live.items():
+                pipe.hset(k, mapping=fields)
+            await pipe.execute()
+
+    # 6. Redis restarts empty in the middle of a backup
+    async def just_started(_):
+        return 0
+
+    real_read, real_write = mb._hgetall_pipeline, mb.executemany
+    for when in ("before a chunk is read", "while a chunk is written"):
+        await seed(client, rows, {})
+        await client.flushdb()
+        await svc.reconcile_with_backup(client, "test")
+        service = svc.RedisBackupService(manager, interval=0)
+        await service._backup_once(client)
+        good = await backup_rows()
+        assert len(good) > 2400, len(good)
+        async with client.pipeline(transaction=False) as pipe:
+            for k in good:
+                pipe.hincrby(k, next(iter(good[k])), 7)
+            await pipe.execute()
+        await mb.set_meta(mb.META_LAST_FULL, None)
+        svc.redis_uptime_s = just_started
+        n, tasks = 0, []
+
+        async def read(*args):
+            nonlocal n
+            n += 1
+            if n == 2:
+                await redis_restarts()
+            return await real_read(*args)
+
+        async def write(*args):
+            nonlocal n
+            n += 1
+            if n == 2:
+                await redis_restarts()
+                tasks.append(asyncio.create_task(svc.reconcile_with_backup(client, "restart noticed")))
+                await asyncio.sleep(2)
+            return await real_write(*args)
+
+        if when.startswith("before"):
+            mb._hgetall_pipeline = read
+        else:
+            mb.executemany = write
+        try:
+            await service._backup_once(client)
+            stopped = "ran to the end"
+        except Exception as e:
+            stopped = type(e).__name__
+        mb._hgetall_pipeline, mb.executemany = real_read, real_write
+        await asyncio.gather(*tasks)
+        await svc.reconcile_with_backup(client, "test")
+        saved = await backup_rows()
+        check(f"Redis restarts {when}: no good row overwritten",
+              saved.keys() == good.keys() and all(
+                  saved[k].get(f, 0) - v in (0, 7) for k in good for f, v in good[k].items()), stopped)
+        check(f"Redis restarts {when}: every count exact", await content(client) == total((saved,), live))
+        svc.redis_uptime_s = uptime
+
+    # 7. MySQL down at startup
+    real_recorded = svc.get_backup_dataset_id
+    fails = 3
+
+    async def mysql_down():
+        nonlocal fails
+        if fails:
+            fails -= 1
+            raise OSError("MySQL is down")
+        return await real_recorded()
+
+    await seed(client, rows, live)
+    svc._INITIAL_RETRY_DELAY = 1
+    svc.get_backup_dataset_id = mysql_down
+    startup = svc.RedisRestoreService(manager)
+    t0 = time.perf_counter()
+    await startup.restore()
+    took = time.perf_counter() - t0
+    check("MySQL down: startup does not wait", took < 0.9, f"{took:.2f}s")
+    for _ in range(300):
+        if not fails and await mb.redis_dataset_id(client) and not await mb.pending_restore(client):
+            break
+        await asyncio.sleep(0.1)
+    check("MySQL down: restored in the background", await content(client) == total(rows, live))
+    svc.get_backup_dataset_id = real_recorded
+    svc._INITIAL_RETRY_DELAY = 0.01
+
+    # 8. shutdown with a restore still to do
+    await seed(client, rows, live)
+    service = svc.RedisBackupService(manager, interval=3600)
+    await service.start()
+    await asyncio.sleep(0)
+    service._running = True
+    await service.stop()
+    want = total(rows, live)
+    check("shutdown finishes the restore", await content(client) == want)
+    saved = await backup_rows()
+    check("then backs up the counts since the restart", all(saved.get(k) == v for k, v in want.items()))
+
+    # 9. rows that cannot be applied, out of memory
+    errors = []
+    sink = logger.add(lambda m: errors.append(str(m)), level="ERROR")
+    await seed(client, rows, live)
+    broken, wrong_type, mixed = (f"counter:raid_daily:{n}:20260101" for n in ("Broken", "WrongType", "Mixed"))
+    await db.executemany("INSERT INTO redis_counter_backup (redis_key, hash_data, backed_up_at) VALUES (%s, %s, NOW() - INTERVAL 1 HOUR)",
+                         [(broken, '{"a": {"b": 1}}'), (wrong_type, '{"a": "1"}'), (mixed, '{"a": "2", "b": "1.5", "c": "3"}')])
+    await client.set(wrong_type, "text")
+    await client.hset(mixed, mapping={"a": 1, "c": 1})
+    try:
+        await svc.reconcile_with_backup(client, "test")
+    except Exception as e:
+        print("  restore failed:", e)
+    got = await client.hgetall(mixed)
+    text = "".join(errors)
+    logger.remove(sink)
+    await client.delete(broken, wrong_type, mixed)
+    check("bad rows are skipped and logged", all(k in text for k in (broken, wrong_type, mixed)) and got == {"a": "3", "c": "4"}, got)
+    check("bad rows: everything else exact", await content(client) == total(rows, live))
+
+    await seed(client, rows, live)
+    limit = (await client.config_get("maxmemory"))["maxmemory"]
+    n = 0
+
+    async def memory_runs_out(*args):
+        nonlocal n
+        n += 1
+        if n == 5:
+            await client.config_set("maxmemory", "1mb")
+        return await real_eval(*args)
+
+    client.eval = memory_runs_out
+    try:
+        await svc.reconcile_with_backup(client, "test")
+        outcome = "no error"
+    except redis.exceptions.RedisError as e:
+        outcome = type(e).__name__
+    finally:
+        client.eval = real_eval
+        await client.config_set("maxmemory", limit)
+    again = await svc.reconcile_with_backup(client, "test")
+    check("out of memory half way: resumed, every count exact",
+          again == "resumed" and await content(client) == total(rows, live), f"{outcome}, then {again}")
+
+    # 10. first run, cut off between tagging Redis and recording the tag in MySQL
+    real_record, real_pipeline = mb.set_backup_dataset_id, client.pipeline
+    want = total(rows, {})
+    want.update({k: {f: int(v) for f, v in fields.items()} for k, fields in live.items()})
+    for down in ("MySQL", "Redis"):
+        await seed(client, rows, live)
+        await db.execute("DELETE FROM redis_backup_meta")
+        fails = 1
+
+        def fail_once():
+            nonlocal fails
+            if fails:
+                fails -= 1
+                raise redis.exceptions.ConnectionError(f"{down} is down")
+
+        async def record(dataset_id):
+            fail_once()
+            await real_record(dataset_id)
+
+        async def tag(*args):
+            fail_once()
+            return await real_eval(*args)
+
+        def pipeline(transaction=True, **kwargs):
+            if transaction:
+                fail_once()
+            return real_pipeline(transaction=transaction, **kwargs)
+
+        if down == "MySQL":
+            mb.set_backup_dataset_id = record
+        else:
+            client.eval, client.pipeline = tag, pipeline
+        outcome = await svc.reconcile_with_backup(client, "test")
+        mb.set_backup_dataset_id, client.eval, client.pipeline = real_record, real_eval, real_pipeline
+        check(f"first run, {down} fails: missing keys restored, live keys left alone",
+              not fails and await content(client) == want, outcome)
+
+    # 11. maintenance tools
+    from my_redis.utils import reencode_hashes, repair_weekly_totals
+    await client.set(mb.RESTORE_KEY, "{}")
+    for name, run in (("reencode_hashes", lambda: reencode_hashes._main(True, "counter:none:*")),
+                      ("repair_weekly_totals", lambda: repair_weekly_totals._main(True, False))):
+        try:
+            await run()
+            refused = ""
+        except SystemExit as e:
+            refused = str(e)
+        check(f"{name} --apply refuses during a restore", "still being restored" in refused)
+
+    client = await manager.check_redis_connection()
     for table in mb._RESTORE_TABLES:
         await db.execute(f"DELETE FROM {table}")
     await db.execute("DELETE FROM redis_backup_meta")
