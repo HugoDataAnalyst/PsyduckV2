@@ -148,7 +148,11 @@ async def transaction(dict_cursor: bool = True, isolation: str | None = None, lo
         except Exception:
             # Never hand the pool a connection stuck outside autocommit
             conn.close()
-        pool.release(conn)
+        except BaseException:   # cancelled right here
+            conn.close()
+            raise
+        finally:
+            pool.release(conn)
 
 
 @dataclass

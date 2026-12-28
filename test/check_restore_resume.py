@@ -661,8 +661,10 @@ async def main() -> int:
               not fails and await content(client) == want, outcome)
 
     # 11. Redis goes back to a snapshot taken half way through a finished restore
+    invasion = f"counter:invasion:Area:{date.today():%Y%m%d}"
+    with_invasion = ({**rows[0], invasion: {"1:4:0:total": "10"}}, rows[1])
     for kind, start in (("merge", live), ("empty Redis", {})):
-        await seed(client, rows, start)
+        await seed(client, with_invasion, start)
         n = 0
         snapshot.clear()
         client.eval = snapshot_early
@@ -676,6 +678,9 @@ async def main() -> int:
                 fields[f] += 1
                 pipe.hincrby(k, f, 1)
             await pipe.execute()
+        # six of the invasions are confirmed: they move to another field
+        await client.hset(invasion, mapping={"1:4:0:total": 4, "1:4:1:total": 6})
+        true[invasion] = {"1:4:0:total": 4, "1:4:1:total": 6}
         await svc.RedisBackupService(manager, interval=0)._backup_once(client)
         await back_to_snapshot()
         good = await backup_sum()
@@ -689,6 +694,42 @@ async def main() -> int:
               await mb.pending_restore(client) is not None and await backup_sum() == good)
         outcome = await svc.reconcile_with_backup(client, "test")
         check(f"old snapshot ({kind}): nothing lost or counted twice", outcome == "resumed" and await content(client) == true)
+
+    # ... or to one from before the live counts were saved at a shutdown
+    service = await interrupted_service()
+    svc._SHUTDOWN_RESTORE_S = 0.02
+    await service.stop()
+    client.eval, svc._SHUTDOWN_RESTORE_S = real_eval, 60
+    snapshot.update(data=await content(client), state=await mb.pending_restore(client))
+    want = total(rows, live)
+    for k in live:
+        f = next(iter(live[k]))
+        await client.hincrby(k, f, 3)
+        want[k][f] += 3
+    await asyncio.sleep(1.1)
+    saved = await svc.RedisBackupService._save_unrestored(client)
+    await back_to_snapshot()
+    outcome = await svc.reconcile_with_backup(client, "test")
+    check("snapshot older than the saved live counts: nothing lost", saved and outcome == "resumed" and await content(client) == want)
+
+    # a task cancelled at the very end of a transaction
+    used = len(db._pool._used)
+    ending = asyncio.Event()
+
+    async def cancelled_at_the_end():
+        async with db.transaction() as cur:
+            connection = cur.connection
+
+            async def autocommit(value):
+                ending.set()
+                await asyncio.sleep(60)
+            connection.autocommit = autocommit
+
+    task = asyncio.create_task(cancelled_at_the_end())
+    await ending.wait()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    check("cancelled transaction gives its connection back", len(db._pool._used) == used)
 
     # backup times when the clocks go back: 00:30 and 01:30 UTC are both 01:30 in Lisbon
     from datetime import datetime, timezone

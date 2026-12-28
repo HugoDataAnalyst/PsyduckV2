@@ -713,6 +713,8 @@ async def first_data_key(client) -> str | None:
 RESTORE_KEY = "psyduckv2:restore"
 _RESTORE_TABLES = ("redis_counter_backup", "redis_timeseries_backup")
 _LIVE_PREFIX = re.compile(r"^live:[0-9a-f]{32}:")
+# Not only growing: a confirmed invasion moves from its unconfirmed field to another
+_MOVING = re.compile(r"^(live:[0-9a-f]{32}:)?(counter|ts):invasion")
 _RESTORE_BATCH_BYTES = 256 * 1024   # per script call: Redis serves nothing else while one runs
 
 # KEYS: RESTORE_KEY, then the rows' keys. ARGV: state before, state after ('' = finished), a letter per row, then the rows' JSON
@@ -720,7 +722,8 @@ _RESTORE_BATCH_BYTES = 256 * 1024   # per script call: Redis serves nothing else
 #   key present -> HINCRBY each field: counts from before a Redis restart are
 #                  added to counts written since. Every backed-up family is a
 #                  pure counter, so the two never overlap (letter a). Letter m:
-#                  keep the higher value of each field. Letter s: skipped
+#                  keep the higher value of each field. Letter s: skipped.
+#                  Letter r: the row replaces the hash
 # The state is written first: if Redis refuses writes (out of memory), nothing
 # has been applied yet. After it nothing may raise, as Redis does not undo a
 # script that fails half way: what cannot be written is skipped and returned
@@ -732,6 +735,7 @@ if ARGV[2] == '' then redis.call('DEL', KEYS[1]) else redis.call('SET', KEYS[1],
 local restored, merged, bad = 0, 0, {}
 local function apply(key, json, how)
     local data = cjson.decode(json)
+    if how == 'r' then redis.call('DEL', key) end
     if redis.call('EXISTS', key) == 0 then
         local args = {}
         for field, value in pairs(data) do
@@ -798,28 +802,47 @@ async def run_restore(client, state: str) -> None:
     async def advance(new_state: str, batch=()) -> tuple[int, int, list[str]]:
         return await client.eval(
             _RESTORE_SCRIPT, len(batch) + 1, RESTORE_KEY, *(_LIVE_PREFIX.sub("", b["redis_key"]) for b in batch),
-            state, new_state, "".join("m" if b["newer"] else add for b in batch), *(b["hash_data"] for b in batch))
+            state, new_state, "".join(b.get("how") or how(b) for b in batch), *(b["hash_data"] for b in batch))
 
     progress = json.loads(state)
     add = "s" if progress["only_absent"] else "a"
 
-    # Keys already passed, if Redis went back to an old snapshot: nothing is
-    # added here, so this needs no progress of its own
-    for table in _RESTORE_TABLES[:_RESTORE_TABLES.index(progress["table"]) + 1]:
-        after = ""
-        while True:
-            sql = (f"SELECT redis_key, hash_data, 1 AS newer FROM {table} FORCE INDEX (PRIMARY) WHERE redis_key > %s "
-                   "AND UNIX_TIMESTAMP(backed_up_at) > %s AND redis_key NOT LIKE 'live:%%' AND redis_key NOT LIKE 'park:%%'")
-            params = [after, progress["began"]]
-            if table == progress["table"]:
-                sql += " AND redis_key <= %s"
-                params.append(progress["after"])
-            rows = await fetch_all(f"{sql} ORDER BY redis_key LIMIT {_CHUNK_SIZE}", params)
-            if not rows:
-                break
-            for batch in _batches(rows):
-                await advance(state, batch)
-            after = rows[-1]["redis_key"]
+    # Has this dataset been backed up, i.e. did Redis go back to a snapshot from before?
+    outdated = await get_meta(META_BACKED_UP) == progress["dataset"]
+
+    def how(row) -> str:
+        if not row["newer"]:
+            return add
+        if _MOVING.match(row["redis_key"]):
+            return "r" if outdated else "s"
+        return "m"
+
+    # First what an old snapshot lacks: counts of this dataset saved at a
+    # shutdown, and newer rows of keys already passed. Nothing is added here, so
+    # this needs no progress of its own (and changes nothing without a reload)
+    current = _RESTORE_TABLES.index(progress["table"])
+    for i, table in enumerate(_RESTORE_TABLES):
+        checks = [("redis_key LIKE %s", [f"live:{progress['dataset']}:%"])]
+        if i <= current:
+            checks.append(("UNIX_TIMESTAMP(backed_up_at) > %s AND redis_key NOT LIKE 'live:%%' "
+                           "AND redis_key NOT LIKE 'park:%%'", [progress["began"]]))
+        if i == current:
+            checks[1][1].append(progress["after"])
+            checks[1] = (checks[1][0] + " AND redis_key <= %s", checks[1][1])
+        for n, (where, params) in enumerate(checks):
+            after = ""
+            while True:
+                rows = await fetch_all(
+                    f"SELECT redis_key, hash_data, 1 AS newer FROM {table} FORCE INDEX (PRIMARY) "
+                    f"WHERE {where} AND redis_key > %s ORDER BY redis_key LIMIT {_CHUNK_SIZE}", [*params, after])
+                if not rows:
+                    break
+                after = rows[-1]["redis_key"]
+                if n == 0:
+                    for row in rows:
+                        row["how"] = "s" if _MOVING.match(row["redis_key"]) else "m"
+                for batch in _batches(rows):
+                    await advance(state, batch)
 
     for table in _RESTORE_TABLES[_RESTORE_TABLES.index(progress["table"]):]:
         if table != progress["table"]:

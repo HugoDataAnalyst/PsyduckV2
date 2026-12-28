@@ -26,7 +26,7 @@ from utils.logger import logger
 _INITIAL_RETRY_DELAY = 5   # seconds
 _MAX_RETRY_DELAY     = 60  # seconds (exponential cap)
 _MAX_ATTEMPTS        = 5
-_SHUTDOWN_RESTORE_S  = 30  # longest a shutdown waits for an unfinished restore
+_SHUTDOWN_RESTORE_S  = 5   # longest a shutdown waits for an unfinished restore before saving what Redis has
 
 
 async def _run_with_retry(label: str, coro_factory, *args, **kwargs) -> bool:
