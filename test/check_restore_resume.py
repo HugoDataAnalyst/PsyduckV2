@@ -11,7 +11,8 @@ Against Redis db 3 and the backup tables of the test stack:
   5. commands of a finished restore reach Redis again, late
   6. Redis restarts empty in the middle of a backup: before a chunk is read, and
      while one is being written
-  7. MySQL is down at startup: startup goes on, the restore follows
+  7. MySQL is down at startup: startup goes on, the restore follows; and at
+     shutdown: no waiting for the retries
   8. shutdown with a restore still to do: finished first, then backed up
   9. rows that cannot be applied, and Redis out of memory half way
  10. first run: MySQL or Redis fails while the restore is being set up
@@ -352,6 +353,17 @@ async def main() -> int:
             break
         await asyncio.sleep(0.1)
     check("MySQL down: restored in the background", await content(client) == total(rows, live))
+
+    fails = 10 ** 6
+    retry = asyncio.create_task(svc.reconcile_now(manager, "test"))
+    service = svc.RedisBackupService(manager, interval=3600)
+    await service.start()
+    await asyncio.sleep(0.2)
+    t0 = time.perf_counter()
+    await service.stop()
+    took = time.perf_counter() - t0
+    check("MySQL down: shutdown does not wait for retries", took < 0.9 and not retry.done(), f"{took:.2f}s")
+    retry.cancel()
     svc.get_backup_dataset_id = real_recorded
     svc._INITIAL_RETRY_DELAY = 0.01
 

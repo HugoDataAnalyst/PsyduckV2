@@ -139,14 +139,14 @@ class RedisBackupService:
         return "full" if since is None else "incremental"
 
     @staticmethod
-    async def _reconcile(client, context: str) -> bool:
+    async def _reconcile(client, context: str, attempts: int = _MAX_ATTEMPTS) -> bool:
         """
         Before writing a backup, make sure Redis has not restarted underneath
         us: backing up a freshly emptied Redis would overwrite good rows with
         partial data. Returns False (skip this backup) if that cannot be checked.
         """
         try:
-            await reconcile_with_backup(client, context)
+            await reconcile_with_backup(client, context, attempts)
             return True
         except Exception as e:
             logger.error("❌ Redis backup ({}): could not check Redis against the backup ({}) "
@@ -184,7 +184,8 @@ class RedisBackupService:
             client = await self._redis_manager.check_redis_connection()
             # Includes finishing a restore: until then the counts written since
             # Redis restarted are only in Redis, and the backup must wait
-            if client and await asyncio.wait_for(self._reconcile(client, "final backup"), _SHUTDOWN_RESTORE_S):
+            if client and await asyncio.wait_for(
+                    self._reconcile(client, "final backup", attempts=1), _SHUTDOWN_RESTORE_S):
                 t0 = time.perf_counter()
                 logger.info("🔚 Final Redis backup on shutdown...")
                 kind = await self._backup_once(client)
@@ -231,16 +232,17 @@ async def reconcile_with_backup(client, context: str, attempts: int = _MAX_ATTEM
 
     Returns a short label for logs and tests.
     """
-    async with _reconcile_lock:
-        delay = _INITIAL_RETRY_DELAY
-        for attempt in range(1, attempts):
-            try:
+    delay = _INITIAL_RETRY_DELAY
+    for attempt in range(1, attempts):
+        try:
+            async with _reconcile_lock:
                 return await _reconcile_unlocked(client, context)
-            except Exception as e:
-                logger.warning("⚠️ Redis restore ({}) failed (attempt {}/{}): {} - retrying in {}s",
-                               context, attempt, attempts, e, delay)
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, _MAX_RETRY_DELAY)
+        except Exception as e:
+            logger.warning("⚠️ Redis restore ({}) failed (attempt {}/{}): {} - retrying in {}s",
+                           context, attempt, attempts, e, delay)
+            await asyncio.sleep(delay)   # without the lock: a shutdown must not wait for this
+            delay = min(delay * 2, _MAX_RETRY_DELAY)
+    async with _reconcile_lock:
         return await _reconcile_unlocked(client, context)
 
 
