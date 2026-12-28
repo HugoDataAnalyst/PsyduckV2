@@ -19,7 +19,7 @@ from my_redis.utils.mysql_backup import (
     check_backup_counts, begin_restore, pending_restore, run_restore, DatasetChanged,
     save_unrestored, discard_unrestored,
     redis_dataset_id, adopt_dataset, redis_uptime_s, get_backup_dataset_id, first_data_key,
-    set_backup_dataset_id, get_meta, set_meta, META_LAST_BACKUP, META_LAST_FULL,
+    set_backup_dataset_id, get_meta, set_meta, META_LAST_BACKUP, META_LAST_FULL, META_BACKED_UP,
 )
 from utils.logger import logger
 
@@ -125,6 +125,7 @@ class RedisBackupService:
         since = await self._backup_window()
         dataset_id = await get_backup_dataset_id()
         started = time.time()
+        await set_meta(META_BACKED_UP, dataset_id)
         await _run_with_retry("Cleanup counter backup",    MySQLCleanup.counters)
         await _run_with_retry("Cleanup timeseries backup", MySQLCleanup.timeseries, self._interval)
         ok_counters = await _run_with_retry("Backup counters", MySQLBackup.counters, client, since_utc=since,
@@ -221,6 +222,7 @@ class RedisBackupService:
         async with _reconcile_lock:
             t0 = time.perf_counter()
             last = await get_meta(META_LAST_BACKUP)
+            failed = 0
             while True:
                 dataset_id = await get_backup_dataset_id()
                 if not dataset_id or await redis_dataset_id(client) != dataset_id:
@@ -228,6 +230,10 @@ class RedisBackupService:
                 state = await pending_restore(client)
                 if not state:
                     return False
+                if await get_meta(META_BACKED_UP) == dataset_id:
+                    logger.warning("⚠️ Shutdown before Redis caught up with the backup after going back to an old "
+                                   "snapshot: the backup is more complete, so it is left alone")
+                    return True
                 try:
                     await save_unrestored(client, state, float(last) if last else None)
                     break
@@ -235,6 +241,12 @@ class RedisBackupService:
                     if await pending_restore(client) == state:
                         raise
                     # The restore's last command only reached Redis now: again, from where it is
+                except Exception as e:
+                    failed += 1
+                    if failed == _MAX_ATTEMPTS:
+                        raise
+                    logger.warning("⚠️ Saving the live counts failed (attempt {}/{}): {} - retrying", failed, _MAX_ATTEMPTS, e)
+                    await asyncio.sleep(1)
             logger.warning("⚠️ Shutdown before the Redis restore was done: live counts saved to MySQL in {:.2f}s, "
                            "the restore continues at the next start", time.perf_counter() - t0)
             return True

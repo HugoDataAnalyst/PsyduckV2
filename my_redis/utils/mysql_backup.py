@@ -29,7 +29,7 @@ from functools import lru_cache
 from datetime import datetime, timedelta, timezone
 import config as AppConfig
 from utils.logger import logger
-from sql.connect_db import execute, executemany, fetch_all, fetch_val, transaction
+from sql.connect_db import execute, fetch_all, fetch_val, transaction
 
 # ── Key patterns to back up ───────────────────────────────────────────────────
 
@@ -199,17 +199,20 @@ async def _live_prefixes(table: str) -> list[str]:
 
 
 async def _write_chunk(table: str, rows: list[tuple[str, str, datetime]], live: list[str]) -> None:
-    sql = _BACKUP_UPSERT.format(table=table)
-    if not live:
-        await executemany(sql, rows)
-        return
     # The new row includes the key's "live:" rows: both at once, or a restore
     # after a backup cut off here would miss them or count them twice
     async with transaction(dict_cursor=False) as cur:
-        await cur.executemany(sql, rows)
-        for prefix in live:
-            await cur.execute(f"DELETE FROM {table} WHERE redis_key IN ({', '.join(['%s'] * len(rows))})",
-                              [prefix + row[0] for row in rows])
+        # backed_up_at in UTC: a local time is ambiguous when the clocks go back
+        await cur.execute("SET time_zone = '+00:00'")
+        try:
+            await cur.executemany(_BACKUP_UPSERT.format(table=table), rows)
+            for prefix in live:
+                await cur.execute(f"DELETE FROM {table} WHERE redis_key IN ({', '.join(['%s'] * len(rows))})",
+                                  [prefix + row[0] for row in rows])
+        except Exception:
+            await cur.execute("SET time_zone = DEFAULT")
+            raise
+        await cur.execute("SET time_zone = DEFAULT")
 
 
 # ── Incremental backup: which keys can still have changed ─────────────────────
@@ -390,7 +393,7 @@ class MySQLBackup:
         for i in range(0, len(keys), _CHUNK_SIZE):
             chunk_keys = keys[i:i + _CHUNK_SIZE]
             async with _chunk_lock:
-                read_at = await fetch_val("SELECT FROM_UNIXTIME(%s)", (int(time.time()),))
+                read_at = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
                 results = await _read_chunk(client, chunk_keys, dataset_id, pending)
 
                 rows: list[tuple[str, str, datetime]] = []
@@ -441,7 +444,7 @@ class MySQLBackup:
         for i in range(0, len(keys), _CHUNK_SIZE):
             chunk_keys = keys[i:i + _CHUNK_SIZE]
             async with _chunk_lock:
-                read_at = await fetch_val("SELECT FROM_UNIXTIME(%s)", (int(time.time()),))
+                read_at = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
                 results = await _read_chunk(client, chunk_keys, dataset_id, pending)
 
                 rows: list[tuple[str, str, datetime]] = []
@@ -613,6 +616,7 @@ async def set_backup_dataset_id(dataset_id: str) -> None:
 
 META_LAST_BACKUP = "backup_last_started_at"   # epoch of the last complete backup's start
 META_LAST_FULL = "backup_last_full_at"          # epoch of the last complete full backup's start
+META_BACKED_UP = "backed_up_dataset_id"   # dataset last backed up, so its restore had finished
 
 
 async def get_meta(name: str) -> str | None:
@@ -741,12 +745,16 @@ local function apply(key, json, how)
         if #args > 0 then redis.call('HSET', key, unpack(args)) end
         restored = restored + 1
     elseif how ~= 's' then
-        local failed = false
+        local failed, held = false, {}
+        if how == 'm' then   -- read once: HGET scans the whole of a listpack hash
+            local all = redis.call('HGETALL', key)
+            for n = 1, #all, 2 do held[all[n]] = all[n + 1] end
+        end
         for field, value in pairs(data) do
             local ok = pcall(function()
                 if how == 'a' then
                     redis.call('HINCRBY', key, field, value)
-                elseif tonumber(value) > tonumber(redis.call('HGET', key, field) or '0') then
+                elseif tonumber(value) > tonumber(held[field] or '0') then
                     redis.call('HSET', key, field, value)
                 end
             end)
@@ -766,6 +774,19 @@ return {restored, merged, bad}
 async def pending_restore(client) -> str | None:
     """State of a restore that has not finished, if any."""
     return await client.get(RESTORE_KEY)
+
+
+def _batches(rows: list[dict]):
+    """The rows in runs of about _RESTORE_BATCH_BYTES, one per script call."""
+    batch, size = [], 0
+    for row in rows:
+        batch.append(row)
+        size += len(row["hash_data"])
+        if size >= _RESTORE_BATCH_BYTES:
+            yield batch
+            batch, size = [], 0
+    if batch:
+        yield batch
 
 
 async def run_restore(client, state: str) -> None:
@@ -788,15 +809,16 @@ async def run_restore(client, state: str) -> None:
         after = ""
         while True:
             sql = (f"SELECT redis_key, hash_data, 1 AS newer FROM {table} FORCE INDEX (PRIMARY) WHERE redis_key > %s "
-                   "AND backed_up_at > FROM_UNIXTIME(%s) AND redis_key NOT LIKE 'live:%%' AND redis_key NOT LIKE 'park:%%'")
+                   "AND UNIX_TIMESTAMP(backed_up_at) > %s AND redis_key NOT LIKE 'live:%%' AND redis_key NOT LIKE 'park:%%'")
             params = [after, progress["began"]]
             if table == progress["table"]:
                 sql += " AND redis_key <= %s"
                 params.append(progress["after"])
-            rows = await fetch_all(f"{sql} ORDER BY redis_key LIMIT 100", params)
+            rows = await fetch_all(f"{sql} ORDER BY redis_key LIMIT {_CHUNK_SIZE}", params)
             if not rows:
                 break
-            await advance(state, rows)
+            for batch in _batches(rows):
+                await advance(state, batch)
             after = rows[-1]["redis_key"]
 
     for table in _RESTORE_TABLES[_RESTORE_TABLES.index(progress["table"]):]:
@@ -809,23 +831,18 @@ async def run_restore(client, state: str) -> None:
         while True:
             # Pages, not one long result set: a stream abandoned half way is
             # read to its end before its connection can be used again
-            sql = (f"SELECT redis_key, hash_data, backed_up_at > FROM_UNIXTIME(%s) AS newer "
+            sql = (f"SELECT redis_key, hash_data, UNIX_TIMESTAMP(backed_up_at) > %s AS newer "
                    f"FROM {table} FORCE INDEX (PRIMARY) WHERE redis_key > %s "
                    "AND redis_key NOT LIKE 'park:%%' AND redis_key NOT LIKE %s")
             params = [progress["began"], progress["after"], f"live:{progress['dataset']}:%"]
             if progress["before"] is not None:
-                sql += " AND (backed_up_at <= FROM_UNIXTIME(%s) OR backed_up_at > FROM_UNIXTIME(%s))"
+                sql += " AND (UNIX_TIMESTAMP(backed_up_at) <= %s OR UNIX_TIMESTAMP(backed_up_at) > %s)"
                 params += [progress["before"], progress["began"]]
             rows = await fetch_all(f"{sql} ORDER BY redis_key LIMIT {_CHUNK_SIZE}", params)
             if not rows:
                 break
-            batch, size = [], 0
-            for i, row in enumerate(rows):
-                batch.append(row)
-                size += len(row["hash_data"])
-                if size < _RESTORE_BATCH_BYTES and i + 1 < len(rows):
-                    continue
-                progress["after"] = row["redis_key"]
+            for batch in _batches(rows):
+                progress["after"] = batch[-1]["redis_key"]
                 done = json.dumps(progress)
                 r, m, bad = await advance(done, batch)
                 if bad:
@@ -833,7 +850,7 @@ async def run_restore(client, state: str) -> None:
                                  "skipped what could not be added: {}", len(bad), bad[:5])
                 restored += r
                 merged += m
-                state, batch, size = done, [], 0
+                state = done
         what = "counter" if table == _RESTORE_TABLES[0] else "timeseries"
         logger.info("Redis restore: {} {} keys restored from MySQL, {} merged into live keys", restored, what, merged)
     await advance("")

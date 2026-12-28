@@ -24,6 +24,7 @@ Redis must end up with exactly backup + live counts every time.
   python test/check_restore_resume.py         (stops the test app while it runs)
 """
 import asyncio
+import contextlib
 import json
 import os
 import random
@@ -423,7 +424,7 @@ async def main() -> int:
         return out
 
     # 6. Redis restarts empty in the middle of a backup
-    real_read, real_write = mb._hgetall_pipeline, mb.executemany
+    real_read, real_write = mb._hgetall_pipeline, mb._write_chunk
     for when in ("before a chunk is read", "while a chunk is written"):
         await seed(client, rows, {})
         await client.flushdb()
@@ -459,13 +460,13 @@ async def main() -> int:
         if when.startswith("before"):
             mb._hgetall_pipeline = read
         else:
-            mb.executemany = write
+            mb._write_chunk = write
         try:
             await service._backup_once(client)
             stopped = "ran to the end"
         except Exception as e:
             stopped = type(e).__name__
-        mb._hgetall_pipeline, mb.executemany = real_read, real_write
+        mb._hgetall_pipeline, mb._write_chunk = real_read, real_write
         await asyncio.gather(*tasks)
         await svc.reconcile_with_backup(client, "test")
         saved = await backup_rows()
@@ -541,6 +542,25 @@ async def main() -> int:
     svc._SHUTDOWN_RESTORE_S = 60
     check("shutdown takes over from restores in the background", all(t.done() for t in others) and took < 3
           and await mb.pending_restore(client) is not None and await backup_sum() == total((*rows, fresh), live), f"{took:.2f}s")
+
+    # ... and MySQL fails once while saving
+    await seed(client, rows, live)
+    real_save, fails = svc.save_unrestored, 1
+
+    async def save(*args):
+        nonlocal fails
+        if fails:
+            fails -= 1
+            raise OSError("Lock wait timeout")
+        await real_save(*args)
+
+    svc.save_unrestored, client.eval, svc._SHUTDOWN_RESTORE_S = save, slow_eval, 0.1
+    service = svc.RedisBackupService(manager, interval=3600)
+    await service.start()
+    await asyncio.sleep(0.01)
+    await service.stop()
+    svc.save_unrestored, client.eval, svc._SHUTDOWN_RESTORE_S = real_save, real_eval, 60
+    check("MySQL error while saving the live counts: retried", not fails and await backup_sum() == total((*rows, fresh), live))
 
     # ... on the first run
     await seed(client, rows, live)
@@ -658,8 +678,70 @@ async def main() -> int:
             await pipe.execute()
         await svc.RedisBackupService(manager, interval=0)._backup_once(client)
         await back_to_snapshot()
+        good = await backup_sum()
+        client.eval, svc._SHUTDOWN_RESTORE_S = slow_eval, 0.02
+        service = svc.RedisBackupService(manager, interval=3600)
+        await service.start()
+        await asyncio.sleep(0.01)
+        await service.stop()
+        client.eval, svc._SHUTDOWN_RESTORE_S = real_eval, 60
+        check(f"old snapshot ({kind}), shutdown before it caught up: backup untouched",
+              await mb.pending_restore(client) is not None and await backup_sum() == good)
         outcome = await svc.reconcile_with_backup(client, "test")
         check(f"old snapshot ({kind}): nothing lost or counted twice", outcome == "resumed" and await content(client) == true)
+
+    # backup times when the clocks go back: 00:30 and 01:30 UTC are both 01:30 in Lisbon
+    from datetime import datetime, timezone
+    from unittest import mock
+
+    @contextlib.asynccontextmanager
+    async def lisbon(**kwargs):
+        async with real_transaction(**kwargs) as cur:
+            async def execute(sql, *params):
+                if sql == "SET time_zone = DEFAULT":
+                    sql = "SET time_zone = 'Europe/Lisbon'"
+                return await real_execute(sql, *params)
+            real_execute = cur.execute
+            await real_execute("SET time_zone = 'Europe/Lisbon'")
+            cur.execute = execute
+            yield cur
+            cur.execute = real_execute
+            await cur.execute("SELECT UNIX_TIMESTAMP(backed_up_at) FROM redis_counter_backup WHERE redis_key = %s", (FRESH,))
+            stamps.append(int((await cur.fetchone())[0]))
+            await cur.execute("SET time_zone = DEFAULT")
+
+    real_transaction, stamps, epochs = mb.transaction, [], [1792884600, 1792888200]
+    for epoch in epochs:
+        read_at = datetime.fromtimestamp(epoch, timezone.utc).replace(tzinfo=None)
+        with mock.patch.object(mb, "transaction", lisbon):
+            await mb._write_chunk("redis_counter_backup", [(FRESH, "{}", read_at)], [])
+    check("backup times exact when the clocks go back", stamps == epochs, stamps)
+
+    # a resumed restore reads large rows in small script calls
+    sizes = []
+
+    async def measure(*args):
+        sizes.append(sum(len(a) for a in args[3 + args[1]:] if isinstance(a, str)))
+        return await real_eval(*args)
+
+    big = {f"counter:pokemon_daily:Big{i}:{date.today():%Y%m%d}": {f"{p}:0:total": "7" for p in range(2600)} for i in range(120)}
+    await seed(client, (big, {}), {})
+    client.eval = measure
+    await svc.reconcile_with_backup(client, "test")
+    await asyncio.sleep(1.1)
+    await svc.RedisBackupService(manager, interval=0)._backup_once(client)
+    first = next(iter(big))
+    await client.hset(first, "0:0:total", 1)
+    keys = sorted(big, key=str.lower)
+    dataset = await mb.redis_dataset_id(client)
+    await client.set(mb.RESTORE_KEY, json.dumps({"table": mb._RESTORE_TABLES[0], "after": keys[-1], "before": None, "only_absent": False,
+                                                 "replaces": None, "dataset": dataset, "began": int(time.time()) - 3600}))
+    sizes.clear()
+    t0 = time.perf_counter()
+    await svc.reconcile_with_backup(client, "test")
+    client.eval = real_eval
+    check("recheck of large keys: small script calls", max(sizes) < 2 * mb._RESTORE_BATCH_BYTES and len(sizes) > 5
+          and await client.hget(first, "0:0:total") == "7", f"{len(sizes)} calls, largest {max(sizes) // 1024} KB, {time.perf_counter() - t0:.2f}s")
 
     # 12. maintenance tools
     from my_redis.utils import reencode_hashes, repair_weekly_totals
