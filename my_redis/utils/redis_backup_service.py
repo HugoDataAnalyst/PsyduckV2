@@ -192,31 +192,43 @@ class RedisBackupService:
                     self._reconcile(client, "final backup", attempts=1), _SHUTDOWN_RESTORE_S)
             except asyncio.TimeoutError:
                 in_step = False
-            if in_step:
+            if in_step or not await self._save_unrestored(client):
                 t0 = time.perf_counter()
                 logger.info("🔚 Final Redis backup on shutdown...")
                 kind = await self._backup_once(client)
                 logger.success("✅ Final Redis backup ({}) complete in {:.2f}s", kind, time.perf_counter() - t0)
-            else:
-                await self._save_unrestored(client)
         except Exception as e:
             logger.error("❌ Final Redis backup failed: {}", e)
 
 
     @staticmethod
-    async def _save_unrestored(client) -> None:
-        """The restore did not finish before the shutdown: save the counts only Redis has."""
+    async def _save_unrestored(client) -> bool:
+        """
+        The restore did not finish before the shutdown: save the counts only
+        Redis has. False if it did finish after all, so a backup can follow.
+        """
         if _reconcile_lock.locked():
             _reconciling.cancel()   # a restore running in the background
         async with _reconcile_lock:
-            state = await pending_restore(client)
-            if not state:
-                return
             t0 = time.perf_counter()
             last = await get_meta(META_LAST_BACKUP)
-            await save_unrestored(client, state, float(last) if last else None)
+            while True:
+                dataset_id = await get_backup_dataset_id()
+                if not dataset_id or await redis_dataset_id(client) != dataset_id:
+                    raise DatasetChanged("Redis and the MySQL backup could not be matched - nothing written")
+                state = await pending_restore(client)
+                if not state:
+                    return False
+                try:
+                    await save_unrestored(client, state, float(last) if last else None)
+                    break
+                except DatasetChanged:
+                    if await pending_restore(client) == state:
+                        raise
+                    # The restore's last command only reached Redis now: again, from where it is
             logger.warning("⚠️ Shutdown before the Redis restore was done: live counts saved to MySQL in {:.2f}s, "
                            "the restore continues at the next start", time.perf_counter() - t0)
+            return True
 
 
 _reconcile_lock = asyncio.Lock()

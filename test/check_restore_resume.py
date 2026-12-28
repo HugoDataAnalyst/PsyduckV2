@@ -84,6 +84,8 @@ async def seed(client, rows, live):
         for k, fields in live.items():
             pipe.hset(k, mapping=fields)
         await pipe.execute()
+    await mb.set_meta(mb.META_LAST_BACKUP, None)
+    await mb.set_meta(mb.META_LAST_FULL, None)
     await mb.set_backup_dataset_id(uuid.uuid4().hex)
 
 
@@ -236,6 +238,57 @@ async def main() -> int:
     check("next start resumes", await svc.reconcile_with_backup(client, "startup") == "resumed")
     check("resumed: every count exact", await content(client) == total(rows, live))
 
+    # the restore's last command reaches Redis after the shutdown gave up on it
+    late, saving = [], asyncio.Event()
+
+    async def lands_late(*args):
+        async def send():
+            await saving.wait()
+            return await real_eval(*args)
+        late.append(asyncio.create_task(send()))
+        return await asyncio.shield(late[-1])
+
+    real_read_chunk = mb._read_chunk
+
+    async def read_after_it_landed(*args):
+        saving.set()
+        await asyncio.gather(*late)
+        return await real_read_chunk(*args)
+
+    service = await interrupted_service()
+    client.eval, mb._read_chunk = lands_late, read_after_it_landed
+    seen = []
+    sink = logger.add(lambda m: seen.append(m.record["message"]), level="ERROR")
+    svc._SHUTDOWN_RESTORE_S = 0.15
+    await service.stop()
+    svc._SHUTDOWN_RESTORE_S = 0.5
+    logger.remove(sink)
+    client.eval, mb._read_chunk = real_eval, real_read_chunk
+    await asyncio.gather(*late)
+    check("last command lands during the shutdown: every count saved", await mb.pending_restore(client) is not None
+          and await backup_sum() == total((*rows, fresh), live), f"{len(late)} commands, {[e[:160] for e in seen]}")
+
+    # ... and is the one that finishes the restore
+    saving.clear()
+    late.clear()
+
+    async def last_one_lands_late(*args):
+        return await (lands_late if args[1] == 1 and args[4] == "" else real_eval)(*args)
+
+    await seed(client, rows, live)
+    client.eval, mb._read_chunk = last_one_lands_late, read_after_it_landed
+    service = svc.RedisBackupService(manager, interval=3600)
+    await service.start()
+    await asyncio.sleep(0.01)
+    svc._SHUTDOWN_RESTORE_S = 5
+    await service.stop()
+    svc._SHUTDOWN_RESTORE_S = 0.5
+    client.eval, mb._read_chunk = real_eval, real_read_chunk
+    want = total(rows, live)
+    want[FRESH] = {"1:total": 5}
+    check("the restore's very last command lands late: final backup written", len(late) == 1
+          and await mb.pending_restore(client) is None and await backup_sum() == want)
+
     # 3. Redis loses its data half way
     service = await interrupted_service()
     await service.stop()
@@ -261,13 +314,16 @@ async def main() -> int:
     for n, during in ((2, "counter:*"), (3, "ts:*")):
         await refill()
         service = await interrupted_service(False, during)
+        svc._SHUTDOWN_RESTORE_S = 0.02
         await service.stop()
+        svc._SHUTDOWN_RESTORE_S = 0.5
         client.eval = real_eval
         want = total((*rows, fresh, *[live] * (n - 1)), live)
         check(f"data lost {n - 1}x during the restore: saved counts add up", await backup_sum() == want)
     pending = await mb.pending_restore(client)
-    check("then resumed: every count exact", "timeseries" in (pending or "")
-          and await svc.reconcile_with_backup(client, "startup") == "resumed" and await content(client) == want)
+    outcome = await svc.reconcile_with_backup(client, "startup")
+    check("then resumed: every count exact", "timeseries" in (pending or "") and outcome == "resumed"
+          and await content(client) == want, f"{outcome} from {pending}")
     await svc.RedisBackupService(manager, interval=0)._backup_once(client)
     check("next backup: no saved rows left over", await backup_sum() == want
           and not await db.fetch_val("SELECT COUNT(*) FROM redis_counter_backup WHERE redis_key NOT LIKE 'counter:%%'"))
