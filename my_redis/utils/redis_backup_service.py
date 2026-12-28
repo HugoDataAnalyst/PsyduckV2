@@ -125,7 +125,6 @@ class RedisBackupService:
         since = await self._backup_window()
         dataset_id = await get_backup_dataset_id()
         started = time.time()
-        await discard_unrestored(client, dataset_id)
         await _run_with_retry("Cleanup counter backup",    MySQLCleanup.counters)
         await _run_with_retry("Cleanup timeseries backup", MySQLCleanup.timeseries, self._interval)
         ok_counters = await _run_with_retry("Backup counters", MySQLBackup.counters, client, since_utc=since,
@@ -135,6 +134,8 @@ class RedisBackupService:
         # Only a complete backup moves the window forward; after a failure the
         # next cycle starts from the last good one again.
         if ok_counters and ok_ts:
+            if since is None:
+                await discard_unrestored(client, dataset_id)
             await set_meta(META_LAST_BACKUP, str(started))
             if since is None:
                 await set_meta(META_LAST_FULL, str(started))
@@ -159,6 +160,8 @@ class RedisBackupService:
         if self._running:
             logger.warning("⚠️ Redis backup service already running")
             return
+        global _stopping
+        _stopping = False
         self._task = asyncio.create_task(self._backup_loop())
         logger.info("🚀 Started Redis backup service")
 
@@ -178,6 +181,14 @@ class RedisBackupService:
                 await self._task
             except asyncio.CancelledError:
                 pass
+
+        # The final backup takes over a restore running in the background, with a time limit
+        global _stopping
+        _stopping = True
+        running = list(_background)
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
 
         # Final backup before shutdown. Deliberately not behind
         # maintenance.exclusive(): waiting out a cleanup pass here could
@@ -207,8 +218,6 @@ class RedisBackupService:
         The restore did not finish before the shutdown: save the counts only
         Redis has. False if it did finish after all, so a backup can follow.
         """
-        if _reconcile_lock.locked():
-            _reconciling.cancel()   # a restore running in the background
         async with _reconcile_lock:
             t0 = time.perf_counter()
             last = await get_meta(META_LAST_BACKUP)
@@ -232,7 +241,8 @@ class RedisBackupService:
 
 
 _reconcile_lock = asyncio.Lock()
-_reconciling: asyncio.Task | None = None   # the task that last took the lock to reconcile
+_background: set[asyncio.Task] = set()   # reconcile_now() calls under way
+_stopping = False
 
 
 async def reconcile_with_backup(client, context: str, attempts: int = _MAX_ATTEMPTS) -> str:
@@ -282,8 +292,6 @@ async def reconcile_with_backup(client, context: str, attempts: int = _MAX_ATTEM
 
 
 async def _reconcile_unlocked(client, context: str) -> str:
-    global _reconciling
-    _reconciling = asyncio.current_task()
     current = await redis_dataset_id(client)
     recorded = await get_backup_dataset_id()
 
@@ -341,14 +349,18 @@ async def _restore(client, state: str) -> None:
 
 async def reconcile_now(redis_manager: RedisManager, context: str) -> None:
     """Fire-and-forget reconcile (e.g. right after a Redis restart is noticed)."""
-    if not AppConfig.redis_mysql_backups:
+    if not AppConfig.redis_mysql_backups or _stopping:
         return
+    task = asyncio.current_task()
+    _background.add(task)
     try:
         client = await redis_manager.check_redis_connection()
         if client:
             await reconcile_with_backup(client, context)
     except Exception as e:
         logger.error("Redis restore ({}): reconciliation failed: {} - the next backup cycle retries", context, e)
+    finally:
+        _background.discard(task)
 
 
 class RedisRestoreService:
