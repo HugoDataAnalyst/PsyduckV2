@@ -175,7 +175,7 @@ Each run reports the app's CPU per 1,000 messages, POST latency (p50/p95/max) an
 | `python smoke_counter_api.py` | Every counter endpoint answers, and no `KEYS` reaches Redis (feed a little first, e.g. one benchmark run) |
 | `python check_geofence_index.py` | The geofence index picks the same area as a linear scan, and how much faster it is |
 | `python check_incremental_backup.py` | Incremental Redis → MySQL backups leave MySQL identical to Redis, across time zones (stops the test app while it runs) |
-| `python check_restore_resume.py` | A Redis restore that is interrupted (timeouts, a shutdown, Redis losing its data again) continues where it stopped with every count exact, and a shutdown ends a running backup cycle before its final backup starts (stops the test app while it runs) |
+| `python check_restore_resume.py` | A Redis restore that is interrupted (timeouts, late duplicate commands, a shutdown, out of memory, MySQL down, Redis losing its data again) continues where it stopped with every count exact; a Redis restart in the middle of a backup overwrites no good row; a shutdown ends a running backup cycle and finishes a pending restore before its final backup (stops the test app while it runs) |
 | `python check_reencode_hashes.py` | `reencode_hashes` shrinks closed counter hashes without changing a value |
 | `python check_repair_weekly_totals.py` | `repair_weekly_totals` restores exactly what a mid-week Redis wipe took |
 | `python check_shiny_odds.py` | Hourly counters end up in `shiny_odds_hourly`, `odds` mode finds the usual odds and each timezone's events, and `migrate_shiny_rates` counts nothing twice. Starts a fresh stack, switches the source in `test/config.json` (put back at the end) and removes the stack |

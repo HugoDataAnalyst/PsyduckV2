@@ -23,7 +23,7 @@ import argparse
 import asyncio
 import time
 
-from my_redis.utils.mysql_backup import BACKUP_GRACE_S, area_offsets_from_redis, counter_last_write_utc
+from my_redis.utils.mysql_backup import BACKUP_GRACE_S, area_offsets_from_redis, counter_last_write_utc, pending_restore
 
 SCAN_COUNT = 2000
 CHUNK = 200
@@ -104,6 +104,9 @@ async def _main(apply: bool, pattern: str) -> None:
     client = await manager.check_redis_connection()
     if not client:
         raise SystemExit("Redis not reachable")
+    if apply and await pending_restore(client):
+        raise SystemExit("Redis is still being restored from the MySQL backup: run this once the log says "
+                         "'Redis restore complete'")
     await reencode(client, pattern, apply)
     await manager.close_redis()
 

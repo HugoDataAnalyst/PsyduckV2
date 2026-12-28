@@ -127,12 +127,16 @@ async def repair(client, families: dict[str, str] = FAMILIES, apply: bool = Fals
 async def _main(apply: bool, list_weeks: bool) -> None:
     import config as AppConfig
     from my_redis.connect_redis import RedisManager
+    from my_redis.utils.mysql_backup import pending_restore
 
     manager = RedisManager()
     await manager.init_redis()
     client = await manager.check_redis_connection()
     if not client:
         raise SystemExit("Redis not reachable")
+    if apply and await pending_restore(client):
+        raise SystemExit("Redis is still being restored from the MySQL backup: run this once the log says "
+                         "'Redis restore complete'")
     stats = await repair(client, apply=apply)
     if list_weeks:
         for key, w, d in sorted(stats["affected"]):

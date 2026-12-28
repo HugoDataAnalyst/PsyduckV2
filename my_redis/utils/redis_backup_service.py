@@ -7,6 +7,7 @@ REDIS_MYSQL_BACKUPS = true and the worker is the leader.
 """
 
 import asyncio
+import json
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -15,15 +16,16 @@ from my_redis.connect_redis import RedisManager
 from my_redis.utils import maintenance
 from my_redis.utils.mysql_backup import (
     MySQLBackup, MySQLCleanup,
-    check_backup_counts, new_restore, pending_restore, run_restore,
-    redis_dataset_id, mint_dataset_id, redis_uptime_s, get_backup_dataset_id, first_data_key,
-    get_meta, set_meta, META_LAST_BACKUP, META_LAST_FULL,
+    check_backup_counts, begin_restore, pending_restore, run_restore, DatasetChanged,
+    redis_dataset_id, adopt_dataset, redis_uptime_s, get_backup_dataset_id, first_data_key,
+    set_backup_dataset_id, get_meta, set_meta, META_LAST_BACKUP, META_LAST_FULL,
 )
 from utils.logger import logger
 
 _INITIAL_RETRY_DELAY = 5   # seconds
 _MAX_RETRY_DELAY     = 60  # seconds (exponential cap)
 _MAX_ATTEMPTS        = 5
+_SHUTDOWN_RESTORE_S  = 60  # longest a shutdown waits for an unfinished restore
 
 
 async def _run_with_retry(label: str, coro_factory, *args, **kwargs) -> bool:
@@ -40,6 +42,8 @@ async def _run_with_retry(label: str, coro_factory, *args, **kwargs) -> bool:
             await coro_factory(*args, **kwargs)
             logger.success("✅ {} complete", label)
             return True
+        except DatasetChanged:
+            raise
         except Exception as e:
             if attempt < _MAX_ATTEMPTS:
                 logger.warning(
@@ -118,11 +122,14 @@ class RedisBackupService:
     async def _backup_once(self, client) -> str:
         """Cleanup + backup of counters and timeseries. Returns "full" or "incremental"."""
         since = await self._backup_window()
+        dataset_id = await get_backup_dataset_id()
         started = time.time()
         await _run_with_retry("Cleanup counter backup",    MySQLCleanup.counters)
         await _run_with_retry("Cleanup timeseries backup", MySQLCleanup.timeseries, self._interval)
-        ok_counters = await _run_with_retry("Backup counters", MySQLBackup.counters, client, since_utc=since)
-        ok_ts = await _run_with_retry("Backup timeseries", MySQLBackup.timeseries, client, since_utc=since)
+        ok_counters = await _run_with_retry("Backup counters", MySQLBackup.counters, client, since_utc=since,
+                                            dataset_id=dataset_id)
+        ok_ts = await _run_with_retry("Backup timeseries", MySQLBackup.timeseries, client, since_utc=since,
+                                      dataset_id=dataset_id)
         # Only a complete backup moves the window forward; after a failure the
         # next cycle starts from the last good one again.
         if ok_counters and ok_ts:
@@ -175,15 +182,16 @@ class RedisBackupService:
         # outlast the shutdown grace period and lose the backup entirely.
         try:
             client = await self._redis_manager.check_redis_connection()
-            if client and await get_backup_dataset_id() and (
-                    await redis_dataset_id(client) is None or await pending_restore(client)):
-                logger.warning("⚠️ Redis still needs (part of) the MySQL backup restored: no final backup, "
-                               "the restore continues at the next start")
-            elif client and await self._reconcile(client, "final backup"):
+            # Includes finishing a restore: until then the counts written since
+            # Redis restarted are only in Redis, and the backup must wait
+            if client and await asyncio.wait_for(self._reconcile(client, "final backup"), _SHUTDOWN_RESTORE_S):
                 t0 = time.perf_counter()
                 logger.info("🔚 Final Redis backup on shutdown...")
                 kind = await self._backup_once(client)
                 logger.success("✅ Final Redis backup ({}) complete in {:.2f}s", kind, time.perf_counter() - t0)
+        except asyncio.TimeoutError:
+            logger.warning("⚠️ Restoring the MySQL backup into Redis takes longer than a shutdown may ({}s): no final "
+                           "backup, the restore continues at the next start", _SHUTDOWN_RESTORE_S)
         except Exception as e:
             logger.error("❌ Final Redis backup failed: {}", e)
 
@@ -191,7 +199,7 @@ class RedisBackupService:
 _reconcile_lock = asyncio.Lock()
 
 
-async def reconcile_with_backup(client, context: str) -> str:
+async def reconcile_with_backup(client, context: str, attempts: int = _MAX_ATTEMPTS) -> str:
     """
     Bring Redis and the MySQL backup back in step, without ever overwriting
     live data. Decided by the dataset id stored in Redis (DATASET_KEY) against
@@ -225,12 +233,12 @@ async def reconcile_with_backup(client, context: str) -> str:
     """
     async with _reconcile_lock:
         delay = _INITIAL_RETRY_DELAY
-        for attempt in range(1, _MAX_ATTEMPTS):
+        for attempt in range(1, attempts):
             try:
                 return await _reconcile_unlocked(client, context)
             except Exception as e:
                 logger.warning("⚠️ Redis restore ({}) failed (attempt {}/{}): {} - retrying in {}s",
-                               context, attempt, _MAX_ATTEMPTS, e, delay)
+                               context, attempt, attempts, e, delay)
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, _MAX_RETRY_DELAY)
         return await _reconcile_unlocked(client, context)
@@ -240,8 +248,13 @@ async def _reconcile_unlocked(client, context: str) -> str:
     current = await redis_dataset_id(client)
     recorded = await get_backup_dataset_id()
 
+    state = await pending_restore(client) if current else None
+    if state and current != recorded and json.loads(state)["replaces"] == recorded:
+        # This restore had begun, only its id never reached MySQL
+        await set_backup_dataset_id(current)
+        recorded = current
+
     if current and current == recorded:
-        state = await pending_restore(client)
         if state:
             logger.warning("Redis restore ({}): continuing the restore that was interrupted at {}", context, state)
             await _restore(client, state)
@@ -254,7 +267,7 @@ async def _reconcile_unlocked(client, context: str) -> str:
         logger.warning("Redis restore ({}): Redis holds dataset {} but the backup is from {} "
                        "(an RDB restored by hand?) - adopting the Redis data, not merging",
                        context, current[:8], recorded[:8] if recorded else "none")
-        await mint_dataset_id(client, current)
+        await adopt_dataset(client, current)
         return "skip:adopted"
 
     uptime = await redis_uptime_s(client)
@@ -275,8 +288,7 @@ async def _reconcile_unlocked(client, context: str) -> str:
 
     # The merge can touch keys of any age: the next backup must be a full one
     await set_meta(META_LAST_FULL, None)
-    state = new_restore(older_than_s=uptime, only_absent=only_absent)
-    await mint_dataset_id(client, restore=state)
+    state = await begin_restore(client, older_than_s=uptime, only_absent=only_absent)
     await _restore(client, state)
     return "recovered-missing" if only_absent else "restored"
 
@@ -335,6 +347,8 @@ class RedisRestoreService:
 
         logger.info("Redis restore: backup holds {} counter rows, {} timeseries rows", counter_rows, ts_rows)
         try:
-            await reconcile_with_backup(client, "startup")
+            await reconcile_with_backup(client, "startup", attempts=1)
         except Exception as e:
-            logger.error("Redis restore: reconciliation failed: {}", e)
+            # Startup (webhooks, the other workers) does not wait for the retries
+            logger.error("Redis restore: reconciliation failed: {} - retrying in the background", e)
+            self._retry = asyncio.create_task(reconcile_now(self._redis_manager, "startup retry"))
