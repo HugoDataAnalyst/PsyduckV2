@@ -180,7 +180,7 @@ _BACKUP_UPSERT = """
 """
 
 
-async def _check_dataset(client, dataset_id: str | None, pending: str | None = None) -> None:
+async def check_dataset(client, dataset_id: str | None, pending: str | None = None) -> None:
     """Raise DatasetChanged unless Redis (still) holds dataset_id, with its restore finished (or at `pending`)."""
     if dataset_id is not None and await client.mget(DATASET_KEY, RESTORE_KEY) != [dataset_id, pending]:
         raise DatasetChanged("Redis lost the data this backup started from - stopped, so good rows are not overwritten")
@@ -188,7 +188,7 @@ async def _check_dataset(client, dataset_id: str | None, pending: str | None = N
 
 async def _read_chunk(client, keys: list[str], dataset_id: str | None, pending: str | None) -> list[dict[str, str] | None]:
     data = await _hgetall_pipeline(client, keys)
-    await _check_dataset(client, dataset_id, pending)
+    await check_dataset(client, dataset_id, pending)
     return data
 
 
@@ -916,6 +916,6 @@ async def save_unrestored(client, state: str, since_utc: float | None) -> None:
 async def discard_unrestored(client, dataset_id: str | None) -> None:
     """After a full backup: what save_unrestored() set aside for keys Redis no longer holds."""
     async with _chunk_lock:
-        await _check_dataset(client, dataset_id)
+        await check_dataset(client, dataset_id)
         for table in _RESTORE_TABLES:
             await execute(f"DELETE FROM {table} WHERE redis_key LIKE 'live:%%' OR redis_key LIKE 'park:%%'")

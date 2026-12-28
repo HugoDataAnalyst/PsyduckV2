@@ -17,7 +17,7 @@ from my_redis.utils import maintenance
 from my_redis.utils.mysql_backup import (
     MySQLBackup, MySQLCleanup,
     check_backup_counts, begin_restore, pending_restore, run_restore, DatasetChanged,
-    save_unrestored, discard_unrestored,
+    save_unrestored, discard_unrestored, check_dataset,
     redis_dataset_id, adopt_dataset, redis_uptime_s, get_backup_dataset_id, first_data_key,
     set_backup_dataset_id, get_meta, set_meta, META_LAST_BACKUP, META_LAST_FULL, META_BACKED_UP,
 )
@@ -125,7 +125,9 @@ class RedisBackupService:
         since = await self._backup_window()
         dataset_id = await get_backup_dataset_id()
         started = time.time()
-        await set_meta(META_BACKED_UP, dataset_id)
+        async with _reconcile_lock:
+            await check_dataset(client, dataset_id)
+            await set_meta(META_BACKED_UP, dataset_id)
         await _run_with_retry("Cleanup counter backup",    MySQLCleanup.counters)
         await _run_with_retry("Cleanup timeseries backup", MySQLCleanup.timeseries, self._interval)
         ok_counters = await _run_with_retry("Backup counters", MySQLBackup.counters, client, since_utc=since,
@@ -221,27 +223,24 @@ class RedisBackupService:
         """
         async with _reconcile_lock:
             t0 = time.perf_counter()
-            last = await get_meta(META_LAST_BACKUP)
             failed = 0
             while True:
-                dataset_id = await get_backup_dataset_id()
-                if not dataset_id or await redis_dataset_id(client) != dataset_id:
-                    raise DatasetChanged("Redis and the MySQL backup could not be matched - nothing written")
-                state = await pending_restore(client)
-                if not state:
-                    return False
-                if await get_meta(META_BACKED_UP) == dataset_id:
-                    logger.warning("⚠️ Shutdown before Redis caught up with the backup after going back to an old "
-                                   "snapshot: the backup is more complete, so it is left alone")
-                    return True
+                state = None
                 try:
+                    _, state = await _prepare(client, "shutdown")
+                    if not state:
+                        return False
+                    if await get_meta(META_BACKED_UP) == json.loads(state)["dataset"]:
+                        logger.warning("⚠️ Shutdown before Redis caught up with the backup after going back to an old "
+                                       "snapshot: the backup is more complete, so it is left alone")
+                        return True
+                    last = await get_meta(META_LAST_BACKUP)
                     await save_unrestored(client, state, float(last) if last else None)
                     break
-                except DatasetChanged:
-                    if await pending_restore(client) == state:
-                        raise
-                    # The restore's last command only reached Redis now: again, from where it is
                 except Exception as e:
+                    # The restore's last command can reach Redis only now: again, from where it is
+                    if isinstance(e, DatasetChanged) and await pending_restore(client) != state:
+                        continue
                     failed += 1
                     if failed == _MAX_ATTEMPTS:
                         raise
@@ -304,6 +303,14 @@ async def reconcile_with_backup(client, context: str, attempts: int = _MAX_ATTEM
 
 
 async def _reconcile_unlocked(client, context: str) -> str:
+    outcome, state = await _prepare(client, context)
+    if state:
+        await _restore(client, state)
+    return outcome
+
+
+async def _prepare(client, context: str) -> tuple[str, str | None]:
+    """Decide what Redis needs and record it. Returns the label and the state of the restore to run, if any."""
     current = await redis_dataset_id(client)
     recorded = await get_backup_dataset_id()
 
@@ -317,18 +324,17 @@ async def _reconcile_unlocked(client, context: str) -> str:
         if state:
             logger.warning("Redis restore ({}): continuing the restore that was interrupted at {}", context, state)
             await set_meta(META_LAST_FULL, None)   # as below; set again if Redis went back to an old snapshot
-            await _restore(client, state)
-            return "resumed"
+            return "resumed", state
         logger.info("Redis restore ({}): Redis still holds the data the backup came from "
                     "(dataset {}) - nothing to restore", context, current[:8])
-        return "skip:same-dataset"
+        return "skip:same-dataset", None
 
     if current:
         logger.warning("Redis restore ({}): Redis holds dataset {} but the backup is from {} "
                        "(an RDB restored by hand?) - adopting the Redis data, not merging",
                        context, current[:8], recorded[:8] if recorded else "none")
         await adopt_dataset(client, current)
-        return "skip:adopted"
+        return "skip:adopted", None
 
     uptime = await redis_uptime_s(client)
     only_absent = False
@@ -349,8 +355,7 @@ async def _reconcile_unlocked(client, context: str) -> str:
     # The merge can touch keys of any age: the next backup must be a full one
     await set_meta(META_LAST_FULL, None)
     state = await begin_restore(client, older_than_s=uptime, only_absent=only_absent)
-    await _restore(client, state)
-    return "recovered-missing" if only_absent else "restored"
+    return "recovered-missing" if only_absent else "restored", state
 
 
 async def _restore(client, state: str) -> None:
@@ -411,7 +416,9 @@ class RedisRestoreService:
 
         logger.info("Redis restore: backup holds {} counter rows, {} timeseries rows", counter_rows, ts_rows)
         try:
-            await reconcile_with_backup(client, "startup", attempts=1)
+            # Nothing recorded yet: only keys missing now are restored, so before webhooks create them
+            first_run = await get_backup_dataset_id() is None
+            await reconcile_with_backup(client, "startup", attempts=_MAX_ATTEMPTS if first_run else 1)
         except Exception as e:
             # Startup (webhooks, the other workers) does not wait for the retries
             logger.error("Redis restore: reconciliation failed: {} - retrying in the background", e)

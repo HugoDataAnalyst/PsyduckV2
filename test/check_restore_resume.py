@@ -13,7 +13,7 @@ Against Redis db 3 and the backup tables of the test stack:
   6. Redis restarts empty in the middle of a backup: before a chunk is read, and
      while one is being written
   7. MySQL is down at startup: startup goes on, the restore follows; and at
-     shutdown: no waiting for the retries
+     shutdown: only a few seconds of retries
   8. shutdown with a restore still to do: finished first, then backed up
   9. rows that cannot be applied, and Redis out of memory half way
  10. first run: MySQL or Redis fails while the restore is being set up
@@ -511,7 +511,7 @@ async def main() -> int:
     t0 = time.perf_counter()
     await service.stop()
     took = time.perf_counter() - t0
-    check("MySQL down: shutdown does not wait for retries", took < 0.9 and retry.done(), f"{took:.2f}s")
+    check("MySQL down: shutdown gives up after a few seconds", took < 5 and retry.done(), f"{took:.2f}s")
     svc.get_backup_dataset_id = real_recorded
     svc._INITIAL_RETRY_DELAY = 0.01
 
@@ -554,13 +554,57 @@ async def main() -> int:
             raise OSError("Lock wait timeout")
         await real_save(*args)
 
+    real_meta, meta_fails = svc.get_meta, 1
+
+    async def meta(name):
+        nonlocal meta_fails
+        if meta_fails:
+            meta_fails -= 1
+            raise OSError("Lost connection")
+        return await real_meta(name)
+
+    svc.get_meta = meta
     svc.save_unrestored, client.eval, svc._SHUTDOWN_RESTORE_S = save, slow_eval, 0.1
     service = svc.RedisBackupService(manager, interval=3600)
     await service.start()
     await asyncio.sleep(0.01)
     await service.stop()
+    svc.get_meta = real_meta
     svc.save_unrestored, client.eval, svc._SHUTDOWN_RESTORE_S = real_save, real_eval, 60
-    check("MySQL error while saving the live counts: retried", not fails and await backup_sum() == total((*rows, fresh), live))
+    check("MySQL errors while saving the live counts: retried", not fails and not meta_fails and await backup_sum() == total((*rows, fresh), live))
+
+    # ... and the restore was only being set up
+    for when in ("before", "after"):
+        await seed(client, rows, live)
+        real_uptime, real_record = svc.redis_uptime_s, mb.set_backup_dataset_id
+        hang = True
+
+        async def stuck_once(real, *args):
+            nonlocal hang
+            if hang:
+                hang = False
+                await asyncio.sleep(60)
+            return await real(*args)
+
+        if when == "before":
+            svc.redis_uptime_s = lambda c: stuck_once(real_uptime, c)
+        else:
+            mb.set_backup_dataset_id = lambda d: stuck_once(real_record, d)
+        svc._SHUTDOWN_RESTORE_S = 0.3
+        service = svc.RedisBackupService(manager, interval=3600)
+        await service.start()
+        await asyncio.sleep(0.01)
+        await service.stop()
+        svc.redis_uptime_s, mb.set_backup_dataset_id, svc._SHUTDOWN_RESTORE_S = real_uptime, real_record, 60
+        check(f"shutdown {when} Redis was tagged: every count saved", not hang
+              and await mb.redis_dataset_id(client) == await mb.get_backup_dataset_id() and await backup_sum() == total((*rows, fresh), live))
+        try:
+            await svc.RedisBackupService(manager, interval=0)._backup_once(client)
+            refused = False
+        except mb.DatasetChanged:
+            refused = True
+        check("no backup recorded during a restore", refused
+              and await mb.get_meta(mb.META_BACKED_UP) != await mb.redis_dataset_id(client))
 
     # ... on the first run
     await seed(client, rows, live)
