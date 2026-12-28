@@ -19,7 +19,7 @@ from my_redis.utils.mysql_backup import (
     check_backup_counts, begin_restore, pending_restore, run_restore, DatasetChanged,
     save_unrestored, discard_unrestored, check_dataset,
     redis_dataset_id, adopt_dataset, redis_uptime_s, get_backup_dataset_id, first_data_key,
-    set_backup_dataset_id, get_meta, set_meta, META_LAST_BACKUP, META_LAST_FULL, META_BACKED_UP,
+    set_backup_dataset_id, get_meta, set_meta, META_LAST_BACKUP, META_LAST_FULL, META_BACKED_UP, behind_backup,
 )
 from utils.logger import logger
 
@@ -230,7 +230,7 @@ class RedisBackupService:
                     _, state = await _prepare(client, "shutdown")
                     if not state:
                         return False
-                    if await get_meta(META_BACKED_UP) == json.loads(state)["dataset"]:
+                    if await behind_backup(state):
                         logger.warning("⚠️ Shutdown before Redis caught up with the backup after going back to an old "
                                        "snapshot: the backup is more complete, so it is left alone")
                         return True
@@ -417,8 +417,10 @@ class RedisRestoreService:
         logger.info("Redis restore: backup holds {} counter rows, {} timeseries rows", counter_rows, ts_rows)
         try:
             # Nothing recorded yet: only keys missing now are restored, so before webhooks create them
-            first_run = await get_backup_dataset_id() is None
-            await reconcile_with_backup(client, "startup", attempts=_MAX_ATTEMPTS if first_run else 1)
+            # (3 attempts: the other workers wait 30s for this one)
+            state = await pending_restore(client)
+            first_run = await get_backup_dataset_id() is None or (state and json.loads(state)["only_absent"])
+            await reconcile_with_backup(client, "startup", attempts=3 if first_run else 1)
         except Exception as e:
             # Startup (webhooks, the other workers) does not wait for the retries
             logger.error("Redis restore: reconciliation failed: {} - retrying in the background", e)

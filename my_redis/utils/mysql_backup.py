@@ -617,6 +617,7 @@ async def set_backup_dataset_id(dataset_id: str) -> None:
 META_LAST_BACKUP = "backup_last_started_at"   # epoch of the last complete backup's start
 META_LAST_FULL = "backup_last_full_at"          # epoch of the last complete full backup's start
 META_BACKED_UP = "backed_up_dataset_id"   # dataset last backed up, so its restore had finished
+META_SAVED_AT = "restore_saved_at"        # state of the restore at the last save_unrestored()
 
 
 async def get_meta(name: str) -> str | None:
@@ -780,6 +781,25 @@ async def pending_restore(client) -> str | None:
     return await client.get(RESTORE_KEY)
 
 
+async def behind_backup(state: str) -> str | None:
+    """
+    Did Redis go back to a snapshot older than what MySQL has of this dataset?
+    "backup": a backup followed the restore; "save": save_unrestored() ran when
+    the restore was further on; None: no, Redis is up to date.
+    """
+    progress = json.loads(state)
+    if await get_meta(META_BACKED_UP) == progress["dataset"]:
+        return "backup"
+    saved = json.loads(await get_meta(META_SAVED_AT) or "{}")
+    if saved.get("dataset") != progress["dataset"]:
+        return None
+    if saved["table"] != progress["table"]:
+        return "save" if progress["table"] == _RESTORE_TABLES[0] else None
+    earlier = await fetch_val("SELECT CONVERT(%s USING utf8mb4) COLLATE utf8mb4_general_ci "
+                              "< CONVERT(%s USING utf8mb4) COLLATE utf8mb4_general_ci", (progress["after"], saved["after"]))
+    return "save" if earlier else None
+
+
 def _batches(rows: list[dict]):
     """The rows in runs of about _RESTORE_BATCH_BYTES, one per script call."""
     batch, size = [], 0
@@ -807,14 +827,13 @@ async def run_restore(client, state: str) -> None:
     progress = json.loads(state)
     add = "s" if progress["only_absent"] else "a"
 
-    # Has this dataset been backed up, i.e. did Redis go back to a snapshot from before?
-    outdated = await get_meta(META_BACKED_UP) == progress["dataset"]
+    behind = await behind_backup(state)
 
     def how(row) -> str:
         if not row["newer"]:
             return add
         if _MOVING.match(row["redis_key"]):
-            return "r" if outdated else "s"
+            return "r" if behind else "s"
         return "m"
 
     # First what an old snapshot lacks: counts of this dataset saved at a
@@ -840,7 +859,7 @@ async def run_restore(client, state: str) -> None:
                 after = rows[-1]["redis_key"]
                 if n == 0:
                     for row in rows:
-                        row["how"] = "s" if _MOVING.match(row["redis_key"]) else "m"
+                        row["how"] = "m" if not _MOVING.match(row["redis_key"]) else "r" if behind == "save" else "s"
                 for batch in _batches(rows):
                     await advance(state, batch)
 
@@ -911,6 +930,7 @@ async def save_unrestored(client, state: str, since_utc: float | None) -> None:
                 await cur.execute(f"DELETE FROM {table} WHERE redis_key LIKE 'live:%%'" + passed.format("redis_key"), params)
             await cur.execute(f"UPDATE {table} SET redis_key = CONCAT(%s, SUBSTRING(redis_key, 6)), "
                               "backed_up_at = backed_up_at WHERE redis_key LIKE 'park:%%'", (own,))
+    await set_meta(META_SAVED_AT, state)
 
 
 async def discard_unrestored(client, dataset_id: str | None) -> None:

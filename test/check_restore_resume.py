@@ -623,6 +623,22 @@ async def main() -> int:
     check("first run, shutdown half way: what Redis holds is saved", await mb.pending_restore(client) is not None
           and await backup_sum() == want)
 
+    # ... whose restore, still unfinished, fails once at the next start: before webhooks start
+    fails, svc._INITIAL_RETRY_DELAY = 1, 0.01
+    real_run = svc.run_restore
+
+    async def fails_once(*args):
+        nonlocal fails
+        if fails:
+            fails -= 1
+            raise OSError("MySQL is down")
+        await real_run(*args)
+
+    svc.run_restore = fails_once
+    await svc.RedisRestoreService(manager).restore()
+    svc.run_restore = real_run
+    check("first run, next start: retried before going on", not fails and await mb.pending_restore(client) is None)
+
     # 9. rows that cannot be applied, out of memory
     errors = []
     sink = logger.add(lambda m: errors.append(str(m)), level="ERROR")
@@ -755,6 +771,40 @@ async def main() -> int:
     await back_to_snapshot()
     outcome = await svc.reconcile_with_backup(client, "test")
     check("snapshot older than the saved live counts: nothing lost", saved and outcome == "resumed" and await content(client) == want)
+
+    # ... also with invasions, and with another shutdown before it caught up
+    await seed(client, with_invasion, {**live, invasion: {"1:4:0:total": "5"}})
+    n = 0
+    snapshot.clear()
+
+    async def snapshot_at_start(*args):
+        nonlocal n
+        n += 1
+        result = await slow_eval(*args)
+        if n == 1:
+            snapshot.update(data=await content(client), state=await mb.pending_restore(client))
+            await asyncio.sleep(1.1)    # saved in a later second than it began
+        return result
+
+    client.eval, svc._SHUTDOWN_RESTORE_S = snapshot_at_start, 1.6
+    service = svc.RedisBackupService(manager, interval=3600)
+    await service.start()
+    await asyncio.sleep(0.01)
+    await service.stop()
+    good = await backup_sum()
+    want = total(with_invasion, {**live, invasion: {"1:4:0:total": "5"}})
+    passed = json.loads(await mb.pending_restore(client))["after"] > invasion
+    await back_to_snapshot()
+    client.eval, svc._SHUTDOWN_RESTORE_S = slow_eval, 0.02
+    service = svc.RedisBackupService(manager, interval=3600)
+    await service.start()
+    await asyncio.sleep(0.01)
+    await service.stop()
+    client.eval, svc._SHUTDOWN_RESTORE_S = real_eval, 60
+    check("snapshot older than the save, shutdown again: saved rows untouched",
+          passed and good == {**want, **total((fresh,), {})} and await backup_sum() == good)
+    outcome = await svc.reconcile_with_backup(client, "test")
+    check("... then resumed: every count exact, invasions too", outcome == "resumed" and await content(client) == want)
 
     # a task cancelled at the very end of a transaction
     used = len(db._pool._used)
