@@ -23,12 +23,13 @@ Performance:
 import asyncio
 import uuid
 import json
+import re
 import time
 from functools import lru_cache
 from datetime import datetime, timedelta, timezone
 import config as AppConfig
 from utils.logger import logger
-from sql.connect_db import execute, executemany, fetch_all, fetch_val
+from sql.connect_db import execute, executemany, fetch_all, fetch_val, transaction
 
 # ── Key patterns to back up ───────────────────────────────────────────────────
 
@@ -179,11 +180,15 @@ _BACKUP_UPSERT = """
 """
 
 
-async def _read_chunk(client, keys: list[str], dataset_id: str | None) -> list[dict[str, str] | None]:
-    """HGETALL of the keys; raises DatasetChanged unless Redis (still) holds all of dataset_id. None = don't check."""
-    data = await _hgetall_pipeline(client, keys)
-    if dataset_id is not None and await client.mget(DATASET_KEY, RESTORE_KEY) != [dataset_id, None]:
+async def _check_dataset(client, dataset_id: str | None, pending: str | None = None) -> None:
+    """Raise DatasetChanged unless Redis (still) holds dataset_id, with its restore finished (or at `pending`)."""
+    if dataset_id is not None and await client.mget(DATASET_KEY, RESTORE_KEY) != [dataset_id, pending]:
         raise DatasetChanged("Redis lost the data this backup started from - stopped, so good rows are not overwritten")
+
+
+async def _read_chunk(client, keys: list[str], dataset_id: str | None, pending: str | None) -> list[dict[str, str] | None]:
+    data = await _hgetall_pipeline(client, keys)
+    await _check_dataset(client, dataset_id, pending)
     return data
 
 
@@ -321,7 +326,7 @@ class MySQLBackup:
 
     @staticmethod
     async def counters(client, *, yield_between_chunks: bool = True, since_utc: float | None = None,
-                       dataset_id: str | None = None) -> int:
+                       dataset_id: str | None = None, pending: str | None = None, prefix: str = "") -> int:
         """
         SCAN counter:* → pipelined HGETALL → upsert into redis_counter_backup.
         Returns number of keys backed up.
@@ -330,6 +335,7 @@ class MySQLBackup:
         keys whose bucket closed before it are skipped; None backs up everything.
 
         dataset_id: stop with DatasetChanged as soon as Redis holds other data.
+        pending, prefix: see save_unrestored().
 
         yield_between_chunks: set False during startup seeding (we want to finish
         fast); leave True for periodic background backups so webhooks keep flowing.
@@ -365,14 +371,14 @@ class MySQLBackup:
             chunk_keys = keys[i:i + _CHUNK_SIZE]
             async with _chunk_lock:
                 read_at = await fetch_val("SELECT FROM_UNIXTIME(%s)", (int(time.time()),))
-                results = await _read_chunk(client, chunk_keys, dataset_id)
+                results = await _read_chunk(client, chunk_keys, dataset_id, pending)
 
                 rows: list[tuple[str, str, datetime]] = []
                 for key, data in zip(chunk_keys, results):
                     if data is None:
                         skipped += 1
                     else:
-                        rows.append((key, json.dumps(data), read_at))
+                        rows.append((prefix + key, json.dumps(data), read_at))
 
                 if rows:
                     await executemany(sql, rows)
@@ -389,7 +395,7 @@ class MySQLBackup:
 
     @staticmethod
     async def timeseries(client, *, yield_between_chunks: bool = True, since_utc: float | None = None,
-                         dataset_id: str | None = None) -> int:
+                         dataset_id: str | None = None, pending: str | None = None, prefix: str = "") -> int:
         """
         SCAN ts:* patterns → pipelined HGETALL → upsert into redis_timeseries_backup.
         Returns number of keys backed up.
@@ -416,7 +422,7 @@ class MySQLBackup:
             chunk_keys = keys[i:i + _CHUNK_SIZE]
             async with _chunk_lock:
                 read_at = await fetch_val("SELECT FROM_UNIXTIME(%s)", (int(time.time()),))
-                results = await _read_chunk(client, chunk_keys, dataset_id)
+                results = await _read_chunk(client, chunk_keys, dataset_id, pending)
 
                 rows: list[tuple[str, str, datetime]] = []
                 for key, data in zip(chunk_keys, results):
@@ -425,7 +431,7 @@ class MySQLBackup:
                     elif unchanged_since(timeseries_last_write_utc(key, data, offsets), since_utc):
                         unchanged += 1
                     else:
-                        rows.append((key, json.dumps(data), read_at))
+                        rows.append((prefix + key, json.dumps(data), read_at))
 
                 if rows:
                     await executemany(sql, rows)
@@ -640,6 +646,7 @@ async def begin_restore(client, older_than_s: int | None = None, only_absent: bo
         "table": _RESTORE_TABLES[0], "after": "",
         "before": None if older_than_s is None else int(time.time()) - int(older_than_s),
         "only_absent": only_absent, "replaces": await get_backup_dataset_id(),
+        "dataset": dataset_id, "began": int(time.time()),
     })
     await client.eval(_MINT_SCRIPT, 2, DATASET_KEY, RESTORE_KEY, "", dataset_id, state)
     await set_backup_dataset_id(dataset_id)
@@ -668,16 +675,27 @@ async def first_data_key(client) -> str | None:
 # applies a batch: a repeated batch finds the state already moved and does
 # nothing, and an interrupted restore resumes after the last batch applied. If
 # Redis loses its data, the state goes with it and the restore starts over.
+#
+# Backups wait for the restore, so a row read from Redis after the restore began
+# means Redis went back to an older snapshot of itself, taken half way through a
+# restore that did finish. Such a row already includes the live counts: the
+# higher value of each field is kept instead of adding.
+#
+# A shutdown that cannot wait for the restore saves what Redis counted under
+# "live:<dataset id>:<key>" (save_unrestored). Those rows are added like any
+# other if Redis loses that dataset, and left out while it still holds it.
 
 RESTORE_KEY = "psyduckv2:restore"
 _RESTORE_TABLES = ("redis_counter_backup", "redis_timeseries_backup")
+_LIVE_PREFIX = re.compile(r"^live:[0-9a-f]{32}:")
 _RESTORE_BATCH_BYTES = 256 * 1024   # per script call: Redis serves nothing else while one runs
 
-# KEYS: RESTORE_KEY, then the rows' keys. ARGV: state before, state after ('' = finished), only_absent, then the rows' JSON
+# KEYS: RESTORE_KEY, then the rows' keys. ARGV: state before, state after ('' = finished), a letter per row, then the rows' JSON
 #   key absent  -> HSET the backed-up hash (restores it)
 #   key present -> HINCRBY each field: counts from before a Redis restart are
 #                  added to counts written since. Every backed-up family is a
-#                  pure counter, so the two never overlap. Skipped if only_absent
+#                  pure counter, so the two never overlap (letter a). Letter m:
+#                  keep the higher value of each field. Letter s: skipped
 # The state is written first: if Redis refuses writes (out of memory), nothing
 # has been applied yet. After it nothing may raise, as Redis does not undo a
 # script that fails half way: what cannot be written is skipped and returned
@@ -687,7 +705,7 @@ if state == ARGV[2] then return {0, 0, {}} end
 if state ~= ARGV[1] then return redis.error_reply('restore state changed') end
 if ARGV[2] == '' then redis.call('DEL', KEYS[1]) else redis.call('SET', KEYS[1], ARGV[2]) end
 local restored, merged, bad = 0, 0, {}
-local function apply(key, json)
+local function apply(key, json, how)
     local data = cjson.decode(json)
     if redis.call('EXISTS', key) == 0 then
         local args = {}
@@ -701,17 +719,24 @@ local function apply(key, json)
         end
         if #args > 0 then redis.call('HSET', key, unpack(args)) end
         restored = restored + 1
-    elseif ARGV[3] == '0' then
+    elseif how ~= 's' then
         local failed = false
         for field, value in pairs(data) do
-            if not pcall(redis.call, 'HINCRBY', key, field, value) then failed = true end
+            local ok = pcall(function()
+                if how == 'a' then
+                    redis.call('HINCRBY', key, field, value)
+                elseif tonumber(value) > tonumber(redis.call('HGET', key, field) or '0') then
+                    redis.call('HSET', key, field, value)
+                end
+            end)
+            if not ok then failed = true end
         end
         merged = merged + 1
         if failed then error('field') end
     end
 end
 for i = 2, #KEYS do
-    if not pcall(apply, KEYS[i], ARGV[i + 2]) then bad[#bad + 1] = KEYS[i] end
+    if not pcall(apply, KEYS[i], ARGV[i + 2], string.sub(ARGV[3], i - 1, i - 1)) then bad[#bad + 1] = KEYS[i] end
 end
 return {restored, merged, bad}
 """
@@ -730,10 +755,11 @@ async def run_restore(client, state: str) -> None:
 
     async def advance(new_state: str, batch=()) -> tuple[int, int, list[str]]:
         return await client.eval(
-            _RESTORE_SCRIPT, len(batch) + 1, RESTORE_KEY, *(b["redis_key"] for b in batch),
-            state, new_state, int(progress["only_absent"]), *(b["hash_data"] for b in batch))
+            _RESTORE_SCRIPT, len(batch) + 1, RESTORE_KEY, *(_LIVE_PREFIX.sub("", b["redis_key"]) for b in batch),
+            state, new_state, "".join("m" if b["newer"] else add for b in batch), *(b["hash_data"] for b in batch))
 
     progress = json.loads(state)
+    add = "s" if progress["only_absent"] else "a"
     for table in _RESTORE_TABLES[_RESTORE_TABLES.index(progress["table"]):]:
         if table != progress["table"]:
             progress.update(table=table, after="")
@@ -744,11 +770,13 @@ async def run_restore(client, state: str) -> None:
         while True:
             # Pages, not one long result set: a stream abandoned half way is
             # read to its end before its connection can be used again
-            sql = f"SELECT redis_key, hash_data FROM {table} FORCE INDEX (PRIMARY) WHERE redis_key > %s"
-            params = [progress["after"]]
+            sql = (f"SELECT redis_key, hash_data, backed_up_at > FROM_UNIXTIME(%s) AS newer "
+                   f"FROM {table} FORCE INDEX (PRIMARY) WHERE redis_key > %s "
+                   "AND redis_key NOT LIKE 'park:%%' AND redis_key NOT LIKE %s")
+            params = [progress["began"], progress["after"], f"live:{progress['dataset']}:%"]
             if progress["before"] is not None:
-                sql += " AND backed_up_at <= FROM_UNIXTIME(%s)"
-                params.append(progress["before"])
+                sql += " AND (backed_up_at <= FROM_UNIXTIME(%s) OR backed_up_at > FROM_UNIXTIME(%s))"
+                params += [progress["before"], progress["began"]]
             rows = await fetch_all(f"{sql} ORDER BY redis_key LIMIT {_CHUNK_SIZE}", params)
             if not rows:
                 break
@@ -770,3 +798,46 @@ async def run_restore(client, state: str) -> None:
         what = "counter" if table == _RESTORE_TABLES[0] else "timeseries"
         logger.info("Redis restore: {} {} keys restored from MySQL, {} merged into live keys", restored, what, merged)
     await advance("")
+
+
+async def save_unrestored(client, state: str, since_utc: float | None) -> None:
+    """
+    Shutdown with the restore stopped at `state`: write Redis' counts to MySQL
+    without losing what is not restored yet. A key the restore has passed holds
+    everything and replaces its row; any other holds only its live counts, which
+    go into a "live:" row next to it. All rows of a key together then always add
+    up to its true count, should Redis lose its data before the restore ends.
+    """
+    progress = json.loads(state)
+    if progress["only_absent"]:
+        return   # first run: live keys may overlap their rows, so nothing can be added up
+    current = _RESTORE_TABLES.index(progress["table"])
+    own = f"live:{progress['dataset']}:"
+    for i, (table, backup) in enumerate(zip(_RESTORE_TABLES, (MySQLBackup.counters, MySQLBackup.timeseries))):
+        # Under "park:" first, which nothing reads: half of this would not add up
+        await execute(f"DELETE FROM {table} WHERE redis_key LIKE 'park:%%'")
+        await backup(client, since_utc=since_utc, dataset_id=progress["dataset"], pending=state, prefix="park:")
+        async with transaction(dict_cursor=False) as cur:
+            await cur.execute(f"DELETE FROM {table} WHERE redis_key LIKE %s", (own + "%",))
+            if i <= current:
+                # Compared by MySQL: "passed" follows its collation, not Python's order
+                passed, params = ("", ()) if i < current else (" AND {} <= %s", (progress["after"],))
+                parked = "redis_key LIKE 'park:%%'" + passed.format("SUBSTRING(redis_key, 6)")
+                await cur.execute(f"""
+                    INSERT INTO {table} (redis_key, hash_data, backed_up_at)
+                    SELECT SUBSTRING(redis_key, 6), hash_data, backed_up_at FROM {table} WHERE {parked}
+                    ON DUPLICATE KEY UPDATE hash_data = VALUES(hash_data), backed_up_at = VALUES(backed_up_at)
+                """, params)
+                await cur.execute(f"DELETE FROM {table} WHERE {parked}", params)
+                # "live:" rows of earlier datasets that are in Redis by now
+                await cur.execute(f"DELETE FROM {table} WHERE redis_key LIKE 'live:%%'" + passed.format("redis_key"), params)
+            await cur.execute(f"UPDATE {table} SET redis_key = CONCAT(%s, SUBSTRING(redis_key, 6)), "
+                              "backed_up_at = backed_up_at WHERE redis_key LIKE 'park:%%'", (own,))
+
+
+async def discard_unrestored(client, dataset_id: str | None) -> None:
+    """Before a backup of a fully restored Redis: its rows include what save_unrestored() had set aside."""
+    async with _chunk_lock:
+        await _check_dataset(client, dataset_id)
+        for table in _RESTORE_TABLES:
+            await execute(f"DELETE FROM {table} WHERE redis_key LIKE 'live:%%' OR redis_key LIKE 'park:%%'")

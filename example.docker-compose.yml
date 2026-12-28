@@ -3,6 +3,7 @@ services:
     container_name: psyduckv2_app
     build: .
     restart: always
+    stop_grace_period: 2m   # time for the final Redis backup (Docker's default is 10s)
     depends_on:
       psyduckv2_db:
         condition: service_healthy

@@ -5,8 +5,9 @@ counts a row twice; a shutdown never backs up next to a running cycle.
 Against Redis db 3 and the backup tables of the test stack:
   1. merge into a refilled Redis while commands time out at random - before
      reaching Redis, or after it already ran them - with live traffic on top
-  2. shutdown half way: no final backup over the good rows, then resumed
-  3. Redis loses its data half way: the restore starts over
+  2. shutdown half way: live counts saved next to the good rows, then resumed
+  3. Redis loses its data half way, once and twice in a row: starts over, live
+     counts of every round included
   4. stop() during a backup cycle: the cycle ends before the final backup starts
   5. commands of a finished restore reach Redis again, late
   6. Redis restarts empty in the middle of a backup: before a chunk is read, and
@@ -16,7 +17,8 @@ Against Redis db 3 and the backup tables of the test stack:
   8. shutdown with a restore still to do: finished first, then backed up
   9. rows that cannot be applied, and Redis out of memory half way
  10. first run: MySQL or Redis fails while the restore is being set up
- 11. the maintenance tools refuse to write while a restore is unfinished
+ 11. Redis goes back to a snapshot taken half way through a finished restore
+ 12. the maintenance tools refuse to write while a restore is unfinished
 Redis must end up with exactly backup + live counts every time.
 
   python test/check_restore_resume.py         (stops the test app while it runs)
@@ -195,30 +197,42 @@ async def main() -> int:
     check("late duplicates change nothing", unchanged and await content(client) == before,
           f"{len(sent)} commands sent again")
 
+    async def backup_sum():
+        """What a Redis that lost everything would get back."""
+        out = {}
+        for table in mb._RESTORE_TABLES:
+            for r in await db.fetch_all(f"SELECT redis_key, hash_data FROM {table}"):
+                fields = out.setdefault(mb._LIVE_PREFIX.sub("", r["redis_key"]), {})
+                for f, v in json.loads(r["hash_data"]).items():
+                    fields[f] = fields.get(f, 0) + int(v)
+        return out
+
+    fresh = {FRESH: {"1:total": "5"}}
+
     # 2. shutdown half way
     svc._SHUTDOWN_RESTORE_S = 0.5
     async def slow_eval(*args):
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0.04)
         return await real_eval(*args)
 
-    async def interrupted_service():
-        await seed(client, rows, live)
+    async def interrupted_service(fresh_seed=True, during="counter:*"):
+        if fresh_seed:
+            await seed(client, rows, live)
         client.eval = slow_eval
         service = svc.RedisBackupService(manager, interval=0)
         await service.start()
-        while len(await client.keys("counter:*")) < 500:
-            await asyncio.sleep(0.05)
+        while len(await client.keys(during)) < 500:
+            await asyncio.sleep(0.005)
         return service
 
     service = await interrupted_service()
-    before = await db.fetch_val("SELECT SUM(CRC32(hash_data)) FROM redis_counter_backup")
     t0 = time.perf_counter()
     await service.stop()
     took = time.perf_counter() - t0
     client.eval = real_eval
     pending = await mb.pending_restore(client)
-    check("shutdown half way is quick and keeps the backup", pending is not None and took < 5
-          and before == await db.fetch_val("SELECT SUM(CRC32(hash_data)) FROM redis_counter_backup"), f"{took:.2f}s, stopped at {pending}")
+    check("shutdown half way is quick and saves every count", pending is not None and took < 5
+          and await backup_sum() == total((*rows, fresh), live), f"{took:.2f}s, stopped at {pending}")
     check("next start resumes", await svc.reconcile_with_backup(client, "startup") == "resumed")
     check("resumed: every count exact", await content(client) == total(rows, live))
 
@@ -228,8 +242,40 @@ async def main() -> int:
     client.eval = real_eval
     await client.flushdb()
     check("data lost half way: starts over", await svc.reconcile_with_backup(client, "startup") == "restored")
-    want = total(rows, {FRESH: {"1:total": "5"}})   # empty Redis: every row is missing
+    want = total((*rows, fresh), live)   # empty Redis: every row is missing
     check("started over: every count exact", await content(client) == want)
+
+    async def just_started(_):
+        return 0
+
+    async def refill():
+        await client.flushdb()
+        async with client.pipeline(transaction=False) as pipe:
+            for k, fields in live.items():
+                pipe.hset(k, mapping=fields)
+            await pipe.execute()
+
+    svc.redis_uptime_s = just_started
+    service = await interrupted_service()
+    await service.stop()
+    for n, during in ((2, "counter:*"), (3, "ts:*")):
+        await refill()
+        service = await interrupted_service(False, during)
+        await service.stop()
+        client.eval = real_eval
+        want = total((*rows, fresh, *[live] * (n - 1)), live)
+        check(f"data lost {n - 1}x during the restore: saved counts add up", await backup_sum() == want)
+    pending = await mb.pending_restore(client)
+    check("then resumed: every count exact", "timeseries" in (pending or "")
+          and await svc.reconcile_with_backup(client, "startup") == "resumed" and await content(client) == want)
+    await svc.RedisBackupService(manager, interval=0)._backup_once(client)
+    check("next backup: no saved rows left over", await backup_sum() == want
+          and not await db.fetch_val("SELECT COUNT(*) FROM redis_counter_backup WHERE redis_key NOT LIKE 'counter:%%'"))
+    svc.redis_uptime_s = uptime
+    await client.flushdb()
+    await client.hset(FRESH, "1:total", 5)
+    await client.set(mb.DATASET_KEY, await mb.get_backup_dataset_id())
+    await mb.set_meta(mb.META_LAST_FULL, None)
 
     # 4. stop() during a cycle
     events, real_counters = [], mb.MySQLBackup.counters
@@ -266,17 +312,7 @@ async def main() -> int:
                 out[r["redis_key"]] = {f: int(v) for f, v in json.loads(r["hash_data"]).items()}
         return out
 
-    async def redis_restarts():
-        await client.flushdb()
-        async with client.pipeline(transaction=False) as pipe:
-            for k, fields in live.items():
-                pipe.hset(k, mapping=fields)
-            await pipe.execute()
-
     # 6. Redis restarts empty in the middle of a backup
-    async def just_started(_):
-        return 0
-
     real_read, real_write = mb._hgetall_pipeline, mb.executemany
     for when in ("before a chunk is read", "while a chunk is written"):
         await seed(client, rows, {})
@@ -298,14 +334,14 @@ async def main() -> int:
             nonlocal n
             n += 1
             if n == 2:
-                await redis_restarts()
+                await refill()
             return await real_read(*args)
 
         async def write(*args):
             nonlocal n
             n += 1
             if n == 2:
-                await redis_restarts()
+                await refill()
                 tasks.append(asyncio.create_task(svc.reconcile_with_backup(client, "restart noticed")))
                 await asyncio.sleep(2)
             return await real_write(*args)
@@ -460,7 +496,48 @@ async def main() -> int:
         check(f"first run, {down} fails: missing keys restored, live keys left alone",
               not fails and await content(client) == want, outcome)
 
-    # 11. maintenance tools
+    # 11. Redis goes back to a snapshot taken half way through a finished restore
+    for kind, start in (("merge", live), ("empty Redis", {})):
+        await seed(client, rows, start)
+        n, snapshot = 0, {}
+
+        async def snapshot_half_way(*args):
+            nonlocal n
+            n += 1
+            result = await real_eval(*args)
+            if n == 6:
+                snapshot.update(data=await content(client), state=await mb.pending_restore(client))
+            return result
+
+        client.eval = snapshot_half_way
+        await svc.reconcile_with_backup(client, "test")
+        client.eval = real_eval
+        await asyncio.sleep(1.1)
+        true = await content(client)
+        async with client.pipeline(transaction=False) as pipe:
+            for k, fields in true.items():
+                f = next(iter(fields))
+                fields[f] += 1
+                pipe.hincrby(k, f, 1)
+            await pipe.execute()
+        await svc.RedisBackupService(manager, interval=0)._backup_once(client)
+        dataset = await mb.redis_dataset_id(client)
+        await client.flushdb()
+        async with client.pipeline(transaction=False) as pipe:
+            for k, fields in snapshot["data"].items():
+                pipe.hset(k, mapping=fields)
+            pipe.set(mb.DATASET_KEY, dataset)
+            pipe.set(mb.RESTORE_KEY, snapshot["state"])
+            await pipe.execute()
+        outcome = await svc.reconcile_with_backup(client, "test")
+        got = await content(client)
+        # a key already restored in the snapshot misses what came after it (here 1), like after any reload
+        behind = [k for k in true if got.get(k) != true[k]]
+        check(f"old snapshot ({kind}): nothing lost or counted twice", outcome == "resumed" and got.keys() == true.keys()
+              and all(got[k] == snapshot["data"][k] and sum(true[k].values()) - sum(got[k].values()) == 1 for k in behind)
+              and len(behind) < len(true) * 0.8, f"{len(true)} keys, {len(behind)} as in the snapshot")
+
+    # 12. maintenance tools
     from my_redis.utils import reencode_hashes, repair_weekly_totals
     await client.set(mb.RESTORE_KEY, "{}")
     for name, run in (("reencode_hashes", lambda: reencode_hashes._main(True, "counter:none:*")),
