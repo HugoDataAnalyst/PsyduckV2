@@ -930,7 +930,9 @@ async def save_unrestored(client, state: str, since_utc: float | None) -> None:
                 await cur.execute(f"DELETE FROM {table} WHERE redis_key LIKE 'live:%%'" + passed.format("redis_key"), params)
             await cur.execute(f"UPDATE {table} SET redis_key = CONCAT(%s, SUBSTRING(redis_key, 6)), "
                               "backed_up_at = backed_up_at WHERE redis_key LIKE 'park:%%'", (own,))
-    await set_meta(META_SAVED_AT, state)
+    # The column holds 255 characters: a cut key only makes the mark a little earlier
+    await set_meta(META_SAVED_AT, json.dumps({"dataset": progress["dataset"], "table": progress["table"],
+                                              "after": progress["after"][:150]}, ensure_ascii=False))
 
 
 async def discard_unrestored(client, dataset_id: str | None) -> None:

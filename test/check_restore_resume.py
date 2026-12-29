@@ -61,7 +61,7 @@ def check(label, ok, detail=""):
 
 
 def make_rows():
-    counters = {f"counter:pokemon_daily:Área {i % 60}:{date.today() - timedelta(days=i // 60):%Y%m%d}":
+    counters = {f"counter:pokemon_daily:Área Metropolitana Número {i % 60}, São João da Conceição:{date.today() - timedelta(days=i // 60):%Y%m%d}":
                 {f"{p}:0:total": str(rng.randint(1, 10 ** 6)) for p in range(rng.choice((3, 50, 600)))}
                 for i in range(1200)}
     series = {f"ts:pokemon:total:Area{i % 40}:{i}:0": {str(1790000000 + 60 * m): str(rng.randint(1, 50)) for m in range(20)}
@@ -80,7 +80,9 @@ async def seed(client, rows, live):
             await db.executemany(f"INSERT INTO {table} (redis_key, hash_data, backed_up_at) VALUES (%s, %s, %s)",
                                  [(k, json.dumps(v), hour_ago) for k, v in items[i:i + 500]])
     # a row backed up from this same Redis: already live, must not be merged
-    await db.execute("INSERT INTO redis_counter_backup (redis_key, hash_data) VALUES (%s, '{\"1:total\": \"5\"}')", (FRESH,))
+    # (stamped by this clock, as the app does: Docker's can be most of a second off)
+    await db.execute("INSERT INTO redis_counter_backup (redis_key, hash_data, backed_up_at) "
+                     "VALUES (%s, '{\"1:total\": \"5\"}', FROM_UNIXTIME(%s))", (FRESH, int(time.time()) - 1))
     async with client.pipeline(transaction=False) as pipe:
         for k, fields in live.items():
             pipe.hset(k, mapping=fields)
@@ -805,6 +807,13 @@ async def main() -> int:
           passed and good == {**want, **total((fresh,), {})} and await backup_sum() == good)
     outcome = await svc.reconcile_with_backup(client, "test")
     check("... then resumed: every count exact, invasions too", outcome == "resumed" and await content(client) == want)
+
+    # ... and a key of the longest kind can be recorded
+    state = json.dumps({**json.loads(snapshot["state"]), "after": f"live:{uuid.uuid4().hex}:counter:pokemon_daily:" + "é" * 690})
+    await client.set(mb.RESTORE_KEY, state)
+    await mb.save_unrestored(client, state, time.time())
+    check("very long key recorded", await mb.behind_backup(snapshot["state"]) == "save")
+    await client.delete(mb.RESTORE_KEY)
 
     # a task cancelled at the very end of a transaction
     used = len(db._pool._used)
