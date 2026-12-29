@@ -417,8 +417,15 @@ class RedisRestoreService:
         logger.info("Redis restore: backup holds {} counter rows, {} timeseries rows", counter_rows, ts_rows)
         try:
             # Nothing recorded yet: only keys missing now are restored, so before webhooks create them
-            state = await pending_restore(client)
-            first_run = await get_backup_dataset_id() is None or (state and json.loads(state)["only_absent"])
+            for attempt in range(1, _MAX_ATTEMPTS + 1):
+                try:
+                    state = await pending_restore(client)
+                    first_run = await get_backup_dataset_id() is None or (state and json.loads(state)["only_absent"])
+                    break
+                except Exception:
+                    if attempt == _MAX_ATTEMPTS:
+                        raise
+                    await asyncio.sleep(1)
             await reconcile_with_backup(client, "startup", attempts=_MAX_ATTEMPTS if first_run else 1)
         except Exception as e:
             # Startup (webhooks, the other workers) does not wait for the retries

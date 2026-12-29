@@ -724,7 +724,8 @@ _RESTORE_BATCH_BYTES = 256 * 1024   # per script call: Redis serves nothing else
 #                  added to counts written since. Every backed-up family is a
 #                  pure counter, so the two never overlap (letter a). Letter m:
 #                  keep the higher value of each field. Letter s: skipped.
-#                  Letter r: the row replaces the hash
+#                  Letter r: the row replaces the hash. Letter k: nothing, even
+#                  if the key is absent
 # The state is written first: if Redis refuses writes (out of memory), nothing
 # has been applied yet. After it nothing may raise, as Redis does not undo a
 # script that fails half way: what cannot be written is skipped and returned
@@ -736,6 +737,7 @@ if ARGV[2] == '' then redis.call('DEL', KEYS[1]) else redis.call('SET', KEYS[1],
 local restored, merged, bad = 0, 0, {}
 local function apply(key, json, how)
     local data = cjson.decode(json)
+    if how == 'k' then return end
     if how == 'r' then redis.call('DEL', key) end
     if redis.call('EXISTS', key) == 0 then
         local args = {}
@@ -833,7 +835,7 @@ async def run_restore(client, state: str) -> None:
         if not row["newer"]:
             return add
         if _MOVING.match(row["redis_key"]):
-            return "r" if behind else "s"
+            return "r" if behind else "k"   # absent: its invasions have moved to another key
         return "m"
 
     # First what an old snapshot lacks: counts of this dataset saved at a
@@ -859,7 +861,7 @@ async def run_restore(client, state: str) -> None:
                 after = rows[-1]["redis_key"]
                 if n == 0:
                     for row in rows:
-                        row["how"] = "m" if not _MOVING.match(row["redis_key"]) else "r" if behind == "save" else "s"
+                        row["how"] = "m" if not _MOVING.match(row["redis_key"]) else "r" if behind == "save" else "k"
                 for batch in _batches(rows):
                     await advance(state, batch)
 

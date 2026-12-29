@@ -480,7 +480,7 @@ async def main() -> int:
 
     # 7. MySQL down at startup
     real_recorded = svc.get_backup_dataset_id
-    fails = 3
+    fails = 6       # more than the 5 tries startup makes to find out if this is a first run
 
     async def mysql_down():
         nonlocal fails
@@ -497,7 +497,7 @@ async def main() -> int:
     t0 = time.perf_counter()
     await startup.restore()
     took = time.perf_counter() - t0
-    check("MySQL down: startup does not wait", took < 0.9, f"{took:.2f}s")
+    check("MySQL down: startup goes on after a few seconds", took < 5, f"{took:.2f}s")
     for _ in range(300):
         if not fails and await mb.redis_dataset_id(client) and not await mb.pending_restore(client):
             break
@@ -640,6 +640,35 @@ async def main() -> int:
     await svc.RedisRestoreService(manager).restore()
     svc.run_restore = real_run
     check("first run, next start: retried before going on", not fails and await mb.pending_restore(client) is None)
+
+    # ... and one where only the look at MySQL fails, once
+    await seed(client, rows, live)
+    await db.execute("DELETE FROM redis_backup_meta")
+    fails = 1
+    svc.get_backup_dataset_id = mysql_down
+    startup = svc.RedisRestoreService(manager)
+    await startup.restore()
+    svc.get_backup_dataset_id = real_recorded
+    want = total(rows, {})
+    want.update({k: {f: int(v) for f, v in fields.items()} for k, fields in live.items()})
+    check("first run, MySQL error at the start: restored before going on", not fails
+          and await mb.pending_restore(client) is None and await content(client) == want)
+
+    # invasions confirmed between an interrupted restore and its retry: their old keys are gone
+    passed_key, waiting_key = f"counter:invasion:Area:{date.today():%Y%m%d}", "ts:invasion:total:Area:1:4:0"
+    await seed(client, rows, {**live, passed_key: {"1:4:0:total": "1"}, waiting_key: {"1799999940": "1"}})
+    client.eval, svc._SHUTDOWN_RESTORE_S = slow_eval, 0.3
+    service = svc.RedisBackupService(manager, interval=3600)
+    await service.start()
+    await asyncio.sleep(0.01)
+    await service.stop()
+    client.eval, svc._SHUTDOWN_RESTORE_S = real_eval, 60
+    state = json.loads(await mb.pending_restore(client))
+    await client.delete(passed_key, waiting_key)
+    await client.hset(waiting_key[:-1] + "1", "1799999940", 1)
+    outcome = await svc.reconcile_with_backup(client, "test")
+    check("confirmed invasions do not come back as unconfirmed", outcome == "resumed" and state["after"] > passed_key
+          and state["table"] == mb._RESTORE_TABLES[0] and not await client.exists(passed_key, waiting_key), f"stopped at {ascii(state['after'])}")
 
     # 9. rows that cannot be applied, out of memory
     errors = []
